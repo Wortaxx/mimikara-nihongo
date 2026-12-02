@@ -977,13 +977,21 @@ function viewSettings() {
 }
 
 // ================= アプリの更新 =================
-const APP_VERSION = 26; // sw.js の CACHE（animejp-v26）と同じ番号にする
+const APP_VERSION = 27; // sw.js の CACHE（animejp-v27）と同じ番号にする
 async function latestVersion() {
   const txt = await fetch('sw.js?nc=' + Date.now(), { cache: 'no-store' }).then(r => r.text());
   const m = txt.match(/animejp-v(\d+)/); return m ? +m[1] : 0;
 }
 async function forceUpdate() { // 保存してある古いファイルを消して、ネットから読み直す（記録やエピソードは消えない）
-  try { const reg = await navigator.serviceWorker.getRegistration(); if (reg) await reg.update(); } catch (e) { }
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (reg) {
+      await reg.update();
+      // 新しい版が入っている途中なら、終わるまで待つ（最大10秒）
+      const sw = reg.installing || reg.waiting;
+      if (sw) await new Promise(res => { const t = setTimeout(res, 10000); sw.addEventListener('statechange', () => { if (sw.state === 'activated' || sw.state === 'redundant') { clearTimeout(t); res(); } }); });
+    }
+  } catch (e) { }
   for (const k of await caches.keys()) await caches.delete(k);
   location.reload();
 }
