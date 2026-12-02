@@ -501,6 +501,7 @@ Listen to the **whole chapter** while the transcript follows along, like live su
 - **＋ Anki** in the top-right corner always adds the sentence being read; the small ＋ next to each sentence adds that one.
 - Tap any word for its meaning. The speed button slows the audio down or speeds it up.
 - It remembers where you stopped in each chapter, and at the end of a chapter it moves on to the next one if you have imported it.
+- **Screen off.** You can lock the phone and keep listening, like a music app: the lock screen and the notification show the sentence being read and the chapter, with pause, previous sentence, next sentence and a progress bar. This works in the chapter reader and paragraph listening too.
 
 #### Paragraph listening (段落リスニング)
 

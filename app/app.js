@@ -147,31 +147,74 @@ function toKana(text) {
 const lineKana = l => l.tk.map(t => t.r || JA.kataToHira(t.s)).join('');
 
 // ================= インポート =================
+// .zip は全体をメモリに入れずに読む：最後にある目次（中央ディレクトリ）だけを読み、中身は File の一部（slice）のまま保存する。
+// エピソード全体の動画（1GB 以上）でもスマホのメモリが足りなくならない。ZIP64（大きい .zip・ファイルが 65535 個以上）にも対応
+const ZIP_BAD = () => new Error('正しい .zip ファイルではありません。');
+const u16 = (v, o) => v.getUint16(o, true), u32 = (v, o) => v.getUint32(o, true), u64 = (v, o) => u32(v, o) + u32(v, o + 4) * 2 ** 32;
+const readBytes = async (file, a, b) => new DataView(await file.slice(a, b).arrayBuffer());
+async function zipIndex(file) {
+  const tailLen = Math.min(file.size, 65557), tail = await readBytes(file, file.size - tailLen, file.size);
+  let e = -1; for (let i = tailLen - 22; i >= 0; i--) if (u32(tail, i) === 0x06054b50) { e = i; break; }   // 目次の終わりの印
+  if (e < 0) throw ZIP_BAD();
+  let count = u16(tail, e + 10), cdSize = u32(tail, e + 12), cdOff = u32(tail, e + 16);
+  if (count === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff) {   // ZIP64：本当の値は別の記録にある
+    if (e < 20 || u32(tail, e - 20) !== 0x07064b50) throw ZIP_BAD();
+    const at = u64(tail, e - 20 + 8), r = await readBytes(file, at, at + 56);
+    if (u32(r, 0) !== 0x06064b50) throw ZIP_BAD();
+    count = u64(r, 32); cdSize = u64(r, 40); cdOff = u64(r, 48);
+  }
+  const cd = await readBytes(file, cdOff, cdOff + cdSize), dec = new TextDecoder(), out = new Map();
+  for (let p = 0, k = 0; k < count; k++) {
+    if (u32(cd, p) !== 0x02014b50) throw ZIP_BAD();
+    const method = u16(cd, p + 10), nl = u16(cd, p + 28), xl = u16(cd, p + 30), cl = u16(cd, p + 32);
+    let comp = u32(cd, p + 20), size = u32(cd, p + 24), off = u32(cd, p + 42);
+    const name = dec.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nl));
+    for (let x = p + 46 + nl, end = x + xl; x + 4 <= end; x += 4 + u16(cd, x + 2)) {   // ZIP64 の追加欄（id 1）：大きなサイズと位置
+      if (u16(cd, x) !== 1) continue;
+      let q = x + 4;
+      if (size === 0xffffffff) { size = u64(cd, q); q += 8; }
+      if (comp === 0xffffffff) { comp = u64(cd, q); q += 8; }
+      if (off === 0xffffffff) off = u64(cd, q);
+    }
+    if (!name.endsWith('/')) out.set(name, { method, comp, size, off });
+    p += 46 + nl + xl + cl;
+  }
+  return out;
+}
+// ひとつのファイルの中身。無圧縮（このアプリのスクリプトの .zip）なら File の一部をそのまま使う（メモリを使わない）
+async function zipBlob(file, ent, type = '') {
+  const lh = await readBytes(file, ent.off, ent.off + 30);
+  if (u32(lh, 0) !== 0x04034b50) throw ZIP_BAD();
+  const start = ent.off + 30 + u16(lh, 26) + u16(lh, 28);
+  if (ent.method === 0) return file.slice(start, start + ent.comp, type);
+  if (ent.method === 8) return new Blob([fflate.inflateSync(new Uint8Array(await file.slice(start, start + ent.comp).arrayBuffer()))], { type });
+  throw new Error('この .zip の圧縮方式には対応していません。');
+}
 async function importZip(file, onStatus, kind) {
   onStatus('ファイルを読み込み中…');
-  const buf = new Uint8Array(await file.arrayBuffer());
-  let files;
-  try { files = fflate.unzipSync(buf); } catch (e) { throw new Error('正しい .zip ファイルではありません。'); }
-  const jsonName = Object.keys(files).find(n => n.endsWith('episode.json'));
+  let Z;
+  try { Z = await zipIndex(file); } catch (e) { throw ZIP_BAD(); }
+  const names = [...Z.keys()], text = async n => (await zipBlob(file, Z.get(n))).text();
+  const jsonName = names.find(n => n.endsWith('episode.json'));
   if (!jsonName) throw new Error('.zip の中に episode.json がありません。');
-  const ep = JSON.parse(new TextDecoder().decode(files[jsonName]));
+  const ep = JSON.parse(await text(jsonName));
   if (kind && epType(ep) !== kind) throw new Error(epType(ep) === 'book' ? 'これはオーディオブックの .zip です。「オーディオブック」から読み込んでください。' : 'これはアニメの .zip です。「アニメ」から読み込んでください。');
-  const dictName = Object.keys(files).find(n => /(^|\/)dict\.json$/.test(n));
-  if (dictName) { onStatus('辞書を保存中…'); await saveYomi(JSON.parse(new TextDecoder().decode(files[dictName]))); }
-  const clipNames = Object.keys(files).filter(n => /clips\/.+\.(mp4|m4a|webm|ogg)$/.test(n));
-  const fullName = Object.keys(files).find(n => /(^|\/)episode\.mp4$/.test(n)); // episodio completo (opcional)
-  if (fullName) { onStatus('エピソード全体の動画を保存中…'); await dbPut('clips', new Blob([files[fullName]], { type: 'video/mp4' }), ep.ep + '#full'); ep.full = true; }
+  const dictName = names.find(n => /(^|\/)dict\.json$/.test(n));
+  if (dictName) { onStatus('辞書を保存中…'); await saveYomi(JSON.parse(await text(dictName))); }
+  const clipNames = names.filter(n => /clips\/.+\.(mp4|m4a|webm|ogg)$/.test(n));
+  const fullName = names.find(n => /(^|\/)episode\.mp4$/.test(n)); // episodio completo (opcional)
+  if (fullName) { onStatus('エピソード全体の動画を保存中…'); await dbPut('clips', await zipBlob(file, Z.get(fullName), 'video/mp4'), ep.ep + '#full'); ep.full = true; }
   let n = 0;
   const d = await idb();
   for (let i = 0; i < clipNames.length; i += 25) {
+    const batch = await Promise.all(clipNames.slice(i, i + 25).map(async name => {
+      const type = name.endsWith('.mp4') ? 'video/mp4' : name.endsWith('.m4a') ? 'audio/mp4' : name.endsWith('.webm') ? 'video/webm' : 'audio/ogg';
+      return [name.split('/').pop().replace(/\.\w+$/, ''), await zipBlob(file, Z.get(name), type)];
+    }));
     await new Promise((res, rej) => {
       const t = d.transaction('clips', 'readwrite'), s = t.objectStore('clips');
-      for (const name of clipNames.slice(i, i + 25)) {
-        const id = name.split('/').pop().replace(/\.\w+$/, '');
-        const type = name.endsWith('.mp4') ? 'video/mp4' : name.endsWith('.m4a') ? 'audio/mp4' : name.endsWith('.webm') ? 'video/webm' : 'audio/ogg';
-        s.put(new Blob([files[name]], { type }), id); n++;
-      }
-      t.oncomplete = res; t.onerror = () => rej(t.error);
+      for (const [id, blob] of batch) { s.put(blob, id); n++; }
+      t.oncomplete = res; t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
     });
     onStatus(`クリップを保存中… ${n}/${clipNames.length}`);
   }
@@ -977,7 +1020,7 @@ function viewSettings() {
 }
 
 // ================= アプリの更新 =================
-const APP_VERSION = 27; // sw.js の CACHE（animejp-v27）と同じ番号にする
+const APP_VERSION = 28; // sw.js の CACHE（animejp-v28）と同じ番号にする
 async function latestVersion() {
   const txt = await fetch('sw.js?nc=' + Date.now(), { cache: 'no-store' }).then(r => r.text());
   const m = txt.match(/animejp-v(\d+)/); return m ? +m[1] : 0;
@@ -2346,28 +2389,86 @@ function viewAnkiBox() {
   setBar(w, h('button', { class: 'btn', disabled: !q.length, onclick: () => { q.forEach(l => S.ankiQ.delete(l.id)); saveAnki(); go('ankibox'); } }, '全部取り消す'), goBtn);
 }
 
+// ================= 画面を消しても聞ける（ロック画面・通知の操作） =================
+// Android の Chrome は 5秒より短い音にはロック画面の操作を出さない。文のクリップ（1〜10秒）の下で無音をずっと流して、
+// ひとつの長い「再生中」にする（そのあいだはアプリが止められず、画面を消しても次の文へ進む）
+let KEEP = null;
+function silentWav(sec, rate = 8000) {
+  const n = sec * rate, b = new ArrayBuffer(44 + n), v = new DataView(b);
+  const s = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  s(0, 'RIFF'); v.setUint32(4, 36 + n, true); s(8, 'WAVE'); s(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true); s(36, 'data'); v.setUint32(40, n, true);
+  new Uint8Array(b, 44).fill(128); // 8bit の無音
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+}
+function keepAlive(on) {
+  if (!on) { if (KEEP && !KEEP.paused) KEEP.pause(); return; }
+  if (!KEEP) { KEEP = new Audio(silentWav(30)); KEEP.loop = true; }
+  if (KEEP.paused) KEEP.play().catch(() => { });
+}
+const MS = 'mediaSession' in navigator ? navigator.mediaSession : null;
+const MS_ACTIONS = ['play', 'pause', 'stop', 'previoustrack', 'nexttrack', 'seekto'];
+// ロック画面に出す文・本の名前と、章の中の位置
+function sessionLine(list, i) {
+  if (!MS) return;
+  const l = list[i], e = S.eps[l.ep] || {};
+  try {
+    MS.metadata = new MediaMetadata({ title: l.t, artist: [e.book, epLabel(l.ep)].filter(Boolean).join('・'), album: '耳から日本語',
+      artwork: [{ src: 'icon-192.png', sizes: '192x192', type: 'image/png' }, { src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+    const t0 = list[0].st, dur = Math.max(1, (list[list.length - 1].en - t0) / 1000);
+    if (MS.setPositionState) MS.setPositionState({ duration: dur, position: Math.min(dur, Math.max(0, (l.st - t0) / 1000)), playbackRate: rateFor(l) });
+  } catch (err) { }
+}
+function sessionHandlers(api) {
+  if (!MS) return;
+  const set = (k, f) => { try { MS.setActionHandler(k, f); } catch (err) { } };
+  set('play', () => api.resume());
+  set('pause', () => api.stop());
+  set('stop', () => api.stop());
+  set('previoustrack', () => api.play(Math.max(0, api.idx - 1)));
+  set('nexttrack', () => api.play(Math.min(api.list.length - 1, api.idx + 1)));
+  set('seekto', d => { const L = api.list, t = L[0].st + d.seekTime * 1000, k = L.findIndex(l => l.en >= t); api.play(k < 0 ? L.length - 1 : k); });
+}
+function sessionClear() {
+  if (!MS) return;
+  for (const k of MS_ACTIONS) try { MS.setActionHandler(k, null); } catch (err) { }
+  MS.metadata = null; MS.playbackState = 'none';
+}
+
 // ================= オーディオブック =================
-// 文のクリップを順番に再生する小さなプレーヤー
-function seqPlayer({ onLine, onEnd, media } = {}) { // media: 動画で再生するときの <video>
+// 文のクリップを順番に再生する小さなプレーヤー。音声だけのとき（本）は、ロック画面からも操作できる
+function seqPlayer({ onLine, onEnd, onState, media } = {}) { // media: 動画で再生するときの <video>
   const a = media || new Audio(); a.preload = 'auto';
-  let list = [], idx = -1, playing = false, token = 0;
+  const bg = !media;
+  let list = [], idx = -1, playing = false, token = 0, loading = false;
+  const state = () => { if (bg && MS) MS.playbackState = playing ? 'playing' : 'paused'; onState && onState(); };
   const playAt = async i => {
     const my = ++token;
-    if (i < 0 || i >= list.length) { playing = false; onEnd && onEnd(); return; }
-    idx = i; playing = true; onLine && onLine(list[i], i); logPlay(list[i]);
+    if (i < 0 || i >= list.length) { playing = false; loading = false; if (bg) keepAlive(false); state(); onEnd && onEnd(); return; }
+    idx = i; playing = true; loading = true; if (bg) { keepAlive(true); sessionLine(list, i); }
+    onLine && onLine(list[i], i); logPlay(list[i]);
     const u = await clipUrl(list[i].id); if (my !== token) return;
     if (!u) return playAt(i + 1);
     a.src = u; a.playbackRate = rateFor(list[i]); a.preservesPitch = true;
     try { await a.play(); } catch (e) { }
+    if (my === token) { loading = false; state(); }
   };
   a.onended = () => { if (playing) playAt(idx + 1); };
+  // 電話がかかってきた・イヤホンを抜いた など、外から止められたとき
+  a.addEventListener('pause', () => { if (playing && !loading && !a.ended) { playing = false; if (bg) keepAlive(false); state(); } });
   const api = {
     load(lines) { list = lines; idx = -1; },
     play(i = 0) { playAt(i); },
-    stop() { token++; playing = false; a.pause(); },
+    // 止めたところから（文の途中から）続ける
+    resume() {
+      if (idx >= 0 && a.currentSrc && !a.ended && a.currentTime > 0) { playing = true; if (bg) keepAlive(true); a.play().catch(() => { }); state(); }
+      else playAt(Math.max(0, idx));
+    },
+    stop() { token++; playing = false; loading = false; a.pause(); if (bg) keepAlive(false); state(); },
     get playing() { return playing; }, get idx() { return idx; }, get list() { return list; }, get audio() { return a; },
   };
-  CLEANUP.push(() => api.stop());
+  if (bg) sessionHandlers(api);
+  CLEANUP.push(() => { api.stop(); if (bg) sessionClear(); });
   return api;
 }
 const passageLines = (ep, n) => { const [a, b] = ep.passages[n]; return ep.lines.slice(a, b + 1); };
@@ -2390,7 +2491,7 @@ function viewBookReader(epId) {
   const rows = [];
   const sp = seqPlayer({
     onLine: (l, i) => { rows.forEach(r => r.classList.remove('playing')); const r = rows[ep.lines.indexOf(l)]; if (r) { r.classList.add('playing'); r.classList.add('heard'); r.scrollIntoView({ behavior: 'smooth', block: 'center' }); } updBar(); },
-    onEnd: () => updBar(),
+    onEnd: () => updBar(), onState: () => updBar(),
   });
   sp.load(ep.lines);
   const passages = ep.passages && ep.passages.length ? ep.passages : [[0, ep.lines.length - 1]];
@@ -2586,7 +2687,7 @@ async function viewListen(arg) {
     if (Date.now() - userScroll > 4000) rows[i].scrollIntoView({ behavior: 'smooth', block: 'center' });
     pos[epId] = i; saveSettings();
   };
-  const events = { onLine: (l, i) => { setCur(i); updBar(); }, onEnd: () => { updBar(); finished(); } };
+  const events = { onLine: (l, i) => { setCur(i); updBar(); }, onEnd: () => { updBar(); finished(); }, onState: () => updBar() };
   SHEET_HOOK = () => { if (sp.playing) { sp.stop(); updBar(); } };
   CLEANUP.push(() => { SHEET_HOOK = null; });
   const sp = fullUrl ? fullPlayer(media, lines, fullUrl, events) : seqPlayer({ media, ...events });
@@ -2632,7 +2733,7 @@ async function viewListen(arg) {
       h('div', { class: 'small muted', style: 'margin:4px 0 12px' }, next ? `5秒後に次の${book ? '章' : '話'}「${epLabel(next)}」へ` : 'おつかれさまでした。'),
       next ? h('button', { class: 'btn primary', onclick: () => go('listen', { ep: next, auto: true }) }, book ? '次の章へ' : '次の話へ') : null));
     if (!document.fullscreenElement) endBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    if (next) { const t = setTimeout(() => go('listen', { ep: next, auto: true }), 5000); CLEANUP.push(() => clearTimeout(t)); }
+    if (next) { if (book) keepAlive(true); const t = setTimeout(() => go('listen', { ep: next, auto: true }), 5000); CLEANUP.push(() => clearTimeout(t)); } // 無音を流したまま：画面が消えていても次の章が始まる
   };
 
   // 下のバー
@@ -2691,6 +2792,7 @@ function viewPassage(arg) {
   const sp = seqPlayer({
     onLine: (l, i) => { const k = lines.indexOf(l); dots.querySelectorAll('i').forEach((d, j) => { d.classList.toggle('on', j === k); if (j < k) d.classList.add('done'); }); rows.forEach((r, j) => r && r.classList.toggle('playing', j === k)); status.textContent = `${k + 1} / ${lines.length} 文目`; upd(); },
     onEnd: () => { plays++; dots.querySelectorAll('i').forEach(d => { d.classList.remove('on'); d.classList.add('done'); }); status.textContent = plays === 1 ? 'どのくらい分かった？ 文字を見て確かめよう。' : `${plays} 回聞きました`; rows.forEach(r => r && r.classList.remove('playing')); upd(); },
+    onState: () => upd(),
   });
   sp.load(lines);
   const upd = () => { bigBtn.innerHTML = sp.playing ? ICON.stop : ICON.play; bigBtn.classList.toggle('on', sp.playing); };
