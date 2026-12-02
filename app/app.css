@@ -479,8 +479,9 @@ select{-webkit-appearance:none;appearance:none;padding-right:34px;background-ima
 .jres:last-child{border-bottom:0}
 .jres .sentence{font-size:17px;line-height:1.7}
 /* ---- novel shelf and volume */
-.epc.nv{width:118px}
-.epc.nv .th{aspect-ratio:2/3;background-size:cover;background-position:center}
+.epc.nv{width:118px;position:relative}
+.epc .nvopen{position:absolute;top:6px;right:6px;width:34px;height:34px;border-radius:50%;border:0;padding:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.55);color:#fff;cursor:pointer;-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px)}
+.epc .nvopen svg{width:18px;height:18px}.epc.nv .th{aspect-ratio:2/3;background-size:cover;background-position:center}
 .epc.nv .th.bookcover{font-size:12px}
 .epc.nv .meta b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ncont{display:flex;gap:12px;align-items:center;cursor:pointer;padding:12px}

@@ -1031,11 +1031,12 @@ function viewHome() {
   { const b = wrapBanner(); if (b) w.append(b); }
   { const c = installCard(); if (c) w.insertBefore(c, w.children[1] || null); }
   // 棚（ラノベは本棚）
-  if (novel) novelHomeShelf(w); else {
+  let setShelfCb = null;
+  if (novel) setShelfCb = novelHomeShelf(w); else {
   w.append(h('div', { class: 'section-title' }, book ? '章（タップで選ぶ）' : 'エピソード（タップで選ぶ）'));
   const shelf = h('div', { class: 'shelf' }); w.append(shelf);
   const drawShelf = () => {
-    shelf.innerHTML = '';
+    const x = shelf.scrollLeft; shelf.innerHTML = '';
     const sel0 = S.settings.eps.filter(e => ids.includes(e));
     for (const id of ids) {
       const e = S.eps[id];
@@ -1057,8 +1058,10 @@ function viewHome() {
     }
     shelf.append(importButton(SEC(), h('button', { class: 'epc add', 'aria-label': book ? '章を読み込む' : 'エピソードを読み込む' },
       h('div', { class: 'th' }, '＋'), h('div', { class: 'meta' }, h('b', {}, book ? '章を追加' : 'エピソードを追加'), h('span', {}, '.zip を読み込む')))));
+    shelf.scrollLeft = x;
   };
   drawShelf();
+  keepShelfScroll(shelf, SEC());
   }
   // 難しさ
   const lvChips = h('div', { class: 'chips' });
@@ -1066,6 +1069,7 @@ function viewHome() {
   const drawCount = () => { cnt.textContent = `${pool().length} 文`; };
   const drawLv = () => { lvChips.innerHTML = ''; [[1, 'やさしい'], [2, 'ふつう'], [3, 'むずかしい']].forEach(([v, t]) => lvChips.append(h('button', { class: 'chip' + (S.settings.lv.includes(v) ? ' on' : ''), onclick: () => { const s = S.settings.lv; S.settings.lv = s.includes(v) ? (s.length > 1 ? s.filter(x => x !== v) : s) : [...s, v].sort(); saveSettings(); drawLv(); drawCount(); } }, t))); lvChips.append(cnt); };
   drawLv(); drawCount();
+  if (setShelfCb) setShelfCb(drawCount);
   w.append(h('div', { class: 'section-title' }, 'むずかしさ'), lvChips);
   // 練習
   const wc = S.lines.length ? weakCard() : null;
@@ -1168,7 +1172,7 @@ function viewSettings() {
 }
 
 // ================= アプリの更新 =================
-const APP_VERSION = 31; // sw.js の CACHE（animejp-v31）と同じ番号にする
+const APP_VERSION = 32; // sw.js の CACHE（animejp-v32）と同じ番号にする
 async function latestVersion() {
   const txt = await fetch('sw.js?nc=' + Date.now(), { cache: 'no-store' }).then(r => r.text());
   const m = txt.match(/animejp-v(\d+)/); return m ? +m[1] : 0;
@@ -3123,14 +3127,41 @@ function novelHomeShelf(w) {
         h('div', { class: 'small muted' }, `${e.title}・` + (ntate() ? `${Math.round(100 * ((p ? p.pa : 0) + 1) / (e.paras.length || 1))}%` : `${pg + 1} / ${novelPages(e).length} ページ`)), h('div', { class: 'bar' }, h('i', { style: `width:${100 * volFrac(last)}%` }))),
       h('span', { class: 'ncgo', html: ICON.book })));
   }
-  w.append(h('div', { class: 'section-title' }, '本棚'));
+  w.append(h('div', { class: 'section-title' }, '本棚（タップで選ぶ・右上で開く）'));
   const shelf = h('div', { class: 'shelf' }); w.append(shelf);
-  for (const e of vols) {
-    const f = volFrac(e.vol);
-    shelf.append(h('button', { class: 'epc nv on', onclick: () => go('nvol', e.vol) }, coverEl(e, 'th'),
-      h('div', { class: 'meta' }, h('b', {}, e.book), h('span', {}, `${volChapters(e.vol).length} 章・${Math.round(100 * f)}%`), h('div', { class: 'bar' }, h('i', { style: `width:${100 * f}%` })))));
-  }
-  shelf.append(importButton('novel', h('button', { class: 'epc nv add', 'aria-label': '巻を読み込む' }, h('div', { class: 'th' }, '＋'), h('div', { class: 'meta' }, h('b', {}, '巻を追加'), h('span', {}, '.zip を読み込む')))));
+  // 巻のカード：タップで練習に入れる／外す（その巻の章をまとめて）。右上のボタンで巻を開く
+  const toggleVol = vid => {
+    const ids = secEpIds('novel'), chs = volChapters(vid);
+    let sel = S.settings.eps.filter(x => ids.includes(x)); if (!sel.length) sel = selEps().slice();
+    sel = sel.some(x => chs.includes(x)) ? sel.filter(x => !chs.includes(x)) : [...sel, ...chs];
+    if (sel.length === ids.length) sel = [];
+    S.settings.eps = [...S.settings.eps.filter(x => !ids.includes(x)), ...sel]; saveSettings();
+  };
+  const draw = () => {
+    const x = shelf.scrollLeft; shelf.innerHTML = '';
+    const inPool = new Set(selEps());
+    for (const e of vols) {
+      const f = volFrac(e.vol), chs = volChapters(e.vol), n = chs.filter(id => inPool.has(id)).length;
+      const card = h('div', { class: 'epc nv ' + (n ? 'on' : 'off'), role: 'button', tabindex: 0, 'aria-pressed': String(!!n), onclick: () => { toggleVol(e.vol); draw(); onShelfChange(); } }, coverEl(e, 'th'),
+        h('button', { class: 'nvopen', 'aria-label': '巻を開く', title: '巻を開く', html: ICON.book, onclick: ev => { ev.stopPropagation(); go('nvol', e.vol); } }),
+        h('div', { class: 'meta' }, h('b', {}, e.book), h('span', {}, (n && n < chs.length ? `練習 ${n}/${chs.length} 章` : `${chs.length} 章`) + `・${Math.round(100 * f)}%`), h('div', { class: 'bar' }, h('i', { style: `width:${100 * f}%` }))));
+      card.onkeydown = ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); card.click(); } };
+      shelf.append(card);
+    }
+    shelf.append(importButton('novel', h('button', { class: 'epc nv add', 'aria-label': '巻を読み込む' }, h('div', { class: 'th' }, '＋'), h('div', { class: 'meta' }, h('b', {}, '巻を追加'), h('span', {}, '.zip を読み込む')))));
+    shelf.scrollLeft = x;
+  };
+  let onShelfChange = () => { };
+  draw();
+  keepShelfScroll(shelf, 'novel');
+  return fn => { onShelfChange = fn; };
+}
+// 横にスクロールする棚の位置を覚えておく（ほかの画面から戻ったときに、同じ所を見せる）
+const SHELF_X = {};
+function keepShelfScroll(shelf, key) {
+  const x = SHELF_X[key] || 0;
+  if (x) { shelf.scrollLeft = x; requestAnimationFrame(() => { shelf.scrollLeft = x; }); }
+  shelf.addEventListener('scroll', () => { SHELF_X[key] = shelf.scrollLeft; }, { passive: true });
 }
 function togglePractice(id) {
   const ids = secEpIds('novel');
