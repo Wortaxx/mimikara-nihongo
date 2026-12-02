@@ -113,7 +113,7 @@ async function loadAll() {
   S.known = new Set(known || []); S.days = days || {}; S.thumbs = thumbs || {};
   S.ankiQ = new Set(ankiq || []); S.ankiDone = new Set(ankidone || []);
   S.vprog = vprog || {}; S.kstat = kstat || {}; S.daily = daily || {}; S.yearly = yearly || {}; S.estat = estat || {};
-  READMAP = null; VOCAB_ALL = null; ELIG_CACHE.clear(); POS_INDEX.clear(); // データが変わったので作り直す（必要になったときに）
+  READMAP = null; VOCAB_ALL = null; ELIG_CACHE.clear(); POS_INDEX.clear(); HOMO.clear(); REAL_KANA.clear(); // データが変わったので作り直す（必要になったときに）
   applyTheme();
 }
 const saveSettings = () => dbPut('kv', S.settings, 'settings');
@@ -358,10 +358,13 @@ const vocabOf = (l, t) => { const e = S.eps[l.ep]; return e && e.vocab && e.voca
 const cleanForm = t => ['n', 'adv', 'adjna'].includes(t.p) || t.s === t.b; // 活用で形が変わった動詞（教わっ など）は選択肢にしない
 const blankCands = l => l.tk.map((t, i) => [t, i]).filter(([t]) => CONTENT_P.includes(t.p) && cleanForm(t) && vocabOf(l, t)?.g?.length);
 // アクセントの練習に使える言葉：辞書形のままの名詞で、アクセントがわかっていて 2〜6拍
-const accentCands = l => l.tk.map((t, i) => [t, i]).filter(([t]) => {
+// 平板と尾高は語の中では同じ音で、うしろの助詞（が・は・を…）でしか聞き分けられない（「の」の前では変わらないことが多い）
+const particleAfter = (l, i) => { const x = l.tk.slice(i + 1).find(t => t.p !== 'sp'); return !!x && x.p === 'prt' && x.s !== 'の'; };
+const accentCands = l => l.tk.map((t, i) => [t, i]).filter(([t, i]) => {
   if (t.p !== 'n' || t.s !== t.b || !t.r) return false;
   const v = vocabOf(l, t), n = moraeOf(t.r).length;
-  return v && v.a != null && v.r === t.r && n >= 2 && n <= 6;
+  if (!(v && v.a != null && v.r === t.r && n >= 2 && n <= 6)) return false;
+  return (v.a !== 0 && v.a !== n) || particleAfter(l, i);   // 平板・尾高は、助詞が続くときだけ聞き分けられる
 });
 // 漢字の練習に使える言葉：辞書形のまま出てきた、漢字をふくむ言葉（読みと意味がわかるもの）
 const kanjiCands = l => l.tk.map((t, i) => [t, i]).filter(([t]) => CONTENT_P.includes(t.p) && t.s === t.b && t.r && moraeOf(t.r).length >= 2 && [...t.s].some(isKanji) && vocabOf(l, t)?.g?.length);
@@ -591,7 +594,12 @@ function resultBlock(l, extra = {}) {
   return box;
 }
 // ひとつの文を「じっくり聞く」（結果の画面から）
-function deepOne(l) { ROUND = { mode: 'deep', i: 1, n: 1, ok: 0, done: 0, used: new Set([l.id]), log: [] }; CLEANUP.forEach(f => { try { f(); } catch (e) { } }); CLEANUP = []; window.scrollTo(0, 0); EX.deep(l, exShell('deep', l)); }
+// ラウンドの途中なら、終わったらそのラウンドにもどる（parent）
+function deepOne(l) {
+  const parent = ROUND && !ROUND.finished && ROUND.mode !== 'deep' ? ROUND : null;
+  ROUND = { mode: 'deep', i: 1, n: 1, ok: 0, done: 0, used: new Set([l.id]), log: [], parent };
+  CLEANUP.forEach(f => { try { f(); } catch (e) { } }); CLEANUP = []; stopRecording(); window.scrollTo(0, 0); navAway(); EX.deep(l, exShell('deep', l));
+}
 
 // Anki のカードの中身（.apkg と AnkiConnect で共通。anki.js のノートタイプと同じ）
 const ANKI_MODEL = '耳から日本語（動画）';
@@ -757,7 +765,22 @@ function installCard() {
     h('button', { class: 'iconbtn', 'aria-label': '閉じる', html: ICON.x, onclick: () => { S.settings.installHide = Date.now() + 14 * DAY; saveSettings(); card.remove(); } }));
   return card;
 }
+// スマホの「戻る」：ホーム以外では履歴を1つだけ積んでおき、「戻る」で画面の ← と同じことをする（アプリが閉じないように）
+let AWAY = false, SKIP_POP = false;
+function navAway() { AWAY = true; if (!(history.state && history.state.away)) history.pushState({ away: 1 }, ''); }
+function navHome() { AWAY = false; if (history.state && history.state.away) { SKIP_POP = true; history.back(); } }
+addEventListener('popstate', () => {
+  if (SKIP_POP) { SKIP_POP = false; if (AWAY) history.pushState({ away: 1 }, ''); return; }
+  if (!AWAY) return;
+  // 先に、開いているものを閉じる（画面いっぱいの動画・辞書のシート）
+  const fs = document.querySelector('.lv-stage.fs'), sh = document.querySelector('.sheet-bg');
+  if (fs || sh) { if (fs) fs.querySelector('.lv-exit').click(); if (sh) sh.remove(); history.pushState({ away: 1 }, ''); return; }
+  AWAY = false; // 履歴はもうホームの位置
+  const back = document.querySelector('header.top .iconbtn[aria-label="戻る"]');
+  if (back) back.click(); else go('home');
+});
 function go(view, arg) {
+  if (view === 'home') navHome(); else navAway();
   VIEW_NOW = view;
   CLEANUP.forEach(f => { try { f(); } catch (e) { } }); CLEANUP = [];
   window.scrollTo(0, 0); stopRecording(); document.querySelectorAll('.sheet-bg').forEach(x => x.remove());
@@ -919,7 +942,7 @@ function viewSettings() {
   };
   const sel = (key, opts, onch) => { const s = h('select', { onchange: () => { S.settings[key] = isNaN(+s.value) ? s.value : +s.value; saveSettings(); onch && onch(); } }, opts.map(([v, t]) => h('option', { value: v, selected: String(S.settings[key]) === String(v) }, t))); return s; };
   w.append(h('div', { class: 'card' }, cardHead(ICON.target, '学習', 1),
-    setRow(ICON.flame, '一日の目標', '毎日これだけ答えると、連続日数が続きます（1〜9999）', num('goal')),
+    setRow(ICON.flame, '一日の目標', 'ホームの輪の目標（1〜9999）。連続日数は、1問でも練習した日が続けばのびます', num('goal')),
     setRow(ICON.replay, '1ラウンドの問題数', '練習1回あたりの問題の数（1〜9999）', num('roundLen')),
     setRow(ICON.ear, 'とても短い文もふくめる', 'ハァ…、ん？ などの短い文も練習に出す', toggle('short')),
     setRow(ICON.gram, '文法クイズのレベル', '文法の練習で出す JLPT のレベル', glvChips(), true)));
@@ -954,7 +977,7 @@ function viewSettings() {
 }
 
 // ================= アプリの更新 =================
-const APP_VERSION = 25; // sw.js の CACHE（animejp-v25）と同じ番号にする
+const APP_VERSION = 26; // sw.js の CACHE（animejp-v26）と同じ番号にする
 async function latestVersion() {
   const txt = await fetch('sw.js?nc=' + Date.now(), { cache: 'no-store' }).then(r => r.text());
   const m = txt.match(/animejp-v(\d+)/); return m ? +m[1] : 0;
@@ -1085,8 +1108,10 @@ let ROUND = null;
 const KINDS = ['dictado', 'hueco', 'ordenar', 'oido', 'gramatica', 'shadowing', 'accent', 'kanji'];
 const KIND_NAME = { dictado: '書き取り', hueco: '穴埋め', ordenar: '並べ替え', oido: '聞き取り', gramatica: '文法', shadowing: 'シャドーイング', accent: 'アクセント', kanji: '漢字', deep: 'じっくり聞く', weak: '弱点' };
 function startRound(mode) {
+  navAway();
   if (mode === 'weak') return startWeak(); ROUND = { mode, i: 0, n: mode === 'deep' ? 3 : S.settings.roundLen, ok: 0, done: 0, used: new Set(), log: [] }; nextItem(); }
 function nextItem() {
+  if (ROUND.i >= ROUND.n && ROUND.parent) { ROUND = ROUND.parent; return nextItem(); } // 途中の「じっくり聞く」から、元のラウンドへ
   if (ROUND.i >= ROUND.n) return go('summary');
   ROUND.target = null;
   if (ROUND.plan) {   // 弱点の練習：先に決めた問題を順番に
@@ -1114,7 +1139,8 @@ function exShell(kind, line) {
   return w;
 }
 function setBar(w, ...btns) { const old = document.querySelector('.actionbar'); if (old) old.remove(); document.getElementById('app').append(actionbar(...btns)); }
-function nextBar(w) { setBar(w, h('button', { class: 'btn primary', onclick: nextItem }, ROUND.i >= ROUND.n ? '結果を見る' : '次へ')); }
+const nextLabel = () => ROUND.i < ROUND.n ? '次へ' : ROUND.parent ? '練習にもどる' : '結果を見る';
+function nextBar(w) { setBar(w, h('button', { class: 'btn primary', onclick: nextItem }, nextLabel())); }
 function verdict(kind, text, target) {
   const ic = kind === 'ok' ? ICON.check : kind === 'bad' ? ICON.x : ICON.minus;
   buzz(kind === 'ok' ? 25 : [60, 40, 60]);
@@ -1138,7 +1164,8 @@ function soundAlikes(k, kata) {
     if (x === 'っ') put('sokuon', i, 1);
     else if (i > 0 && 'かきくけこさしすせそたちつてとぱぴぷぺぽ'.includes(x[0]) && !'っんー'.includes(m[i - 1]) && !(i > 1 && (m[i - 1] === LONG_OF[vowelOf(m[i - 2])] || m[i - 1] === LONG_ALT[vowelOf(m[i - 2])]))) put('sokuon', i, 0, 'っ');
     if (v && x !== 'っ') {
-      if (nx === 'ー' || nx === LONG_OF[v] || nx === LONG_ALT[v]) put('long', i + 1, 1);
+      // 語の最後ののばす音は消さない（ほんとう→ほんと、せんせい→せんせ は、話し言葉で本当に聞こえるから）
+      if (nx === 'ー' || nx === LONG_OF[v] || nx === LONG_ALT[v]) { if (i + 2 < m.length) put('long', i + 1, 1); }
       // のばす音を足すのは、語の途中で、っ・ん の前でなく、すでにのばした音でもないとき
       else if (x !== 'ん' && nx && !'っんー'.includes(nx) && !(i > 0 && (x === LONG_OF[vowelOf(m[i - 1])] || x === LONG_ALT[vowelOf(m[i - 1])]))) put('long', i + 1, 0, kata ? 'ー' : LONG_OF[v]);
     }
@@ -1210,26 +1237,31 @@ const EX = {
     const tw = ROUND && ROUND.target && ROUND.target.word, tf = tw && blankCands(l).find(([t]) => t.b === tw);
     if (tf) cands = [tf];
     const [target, ti] = cands[0];
-    const others = shuffle((posIndex()[target.p] || []).filter(t => t.b !== target.b && t.s !== target.s && Math.abs(t.s.length - target.s.length) <= 2));
+    // まちがいの選択肢：音が近い言葉から（意味だけでは消せないように）
+    const pos = (posIndex()[target.p] || []).filter(t => t.b !== target.b && t.s !== target.s && Math.abs(t.s.length - target.s.length) <= 2);
+    const tr = target.r || '', near = t => JA.lev(t.r || t.s, tr) + Math.random() * 0.9;
+    const others = tr ? pos.map(t => [t, near(t)]).sort((a, b) => a[1] - b[1]).map(([t]) => t) : shuffle(pos);
     const opts = [target.s]; for (const t of others) { if (!opts.includes(t.s)) opts.push(t.s); if (opts.length === 4) break; }
     w.append(playerEl(l));
     w.append(h('div', { class: 'qtitle' }, 'ぬけている言葉はどれ？'));
     const sc = h('div', { class: 'card' }, sentenceEl(l, { blank: ti, tap: false }));
     w.append(sc);
     const box = h('div', { class: 'opts' });
-    for (const o of shuffle(opts)) box.append(h('button', { class: 'opt big', onclick: e => {
+    const answer = (o, btn) => {   // o＝null：「わからない」
+      if (box.classList.contains('done')) return;
       const ok = o === target.s;
-      box.querySelectorAll('.opt').forEach(b => { b.disabled = true; if (b.textContent === target.s) b.classList.add('right'); });
-      if (!ok) e.currentTarget.classList.add('wrong');
+      box.classList.add('done'); box.querySelectorAll('.opt').forEach(b => { b.disabled = true; if (b.textContent === target.s) b.classList.add('right'); });
+      if (btn && !ok) btn.classList.add('wrong');
       finish(l, 'hueco', ok); logE('word', target.b, ok);
       const v = vocabOf(l, target);
       w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : `正解は「${target.s}」`, sc));
       w.append(h('div', { class: 'small', style: 'margin:-4px 2px 8px' }, h('b', {}, target.b), `（${v.r}）：${v.g[0]}`));
       w.append(resultBlock(l, { hl: [ti, ti] }));
       nextBar(w);
-    } }, o));
+    };
+    for (const o of shuffle(opts)) box.append(h('button', { class: 'opt big', onclick: e => answer(o, e.currentTarget) }, o));
     w.append(box);
-    setBar(w, h('button', { class: 'btn ghost', onclick: () => { box.querySelector('.opt:not(:disabled)') && [...box.children].find(b => b.textContent !== target.s)?.click(); } }, 'わからない'));
+    setBar(w, h('button', { class: 'btn ghost', onclick: () => answer(null) }, 'わからない'));
   },
 
   ordenar(l, w) {
@@ -1269,16 +1301,18 @@ const EX = {
     w.append(playerEl(l));
     w.append(h('div', { class: 'qtitle' }, 'どの文が聞こえた？（ちがうのは小さな音だけ）'));
     const box = h('div', { class: 'opts' });
-    opts.forEach((o, k) => box.append(h('button', { class: 'opt big', onclick: e => {
-      const ok = o === null;
+    const answer = (o, btn) => {   // btn なし：「わからない」（どの音をまちがえたかは記録しない）
+      if (box.classList.contains('done')) return;
+      const ok = !!btn && o === null;
       box.classList.add('done'); box.querySelectorAll('.opt').forEach(x => x.disabled = true);
-      e.currentTarget.classList.add(ok ? 'right' : 'wrong'); box.children[opts.indexOf(null)].classList.add('right');
+      if (btn) btn.classList.add(ok ? 'right' : 'wrong'); box.children[opts.indexOf(null)].classList.add('right');
       finish(l, 'oido', ok);
-      if (ok) new Set(so.alts.map(a => a.type)).forEach(t => logE('snd', t, true)); else logE('snd', o.type, false);
-      w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : `正解は緑の文です。赤い所の音がちがいます：${SND_NAME[o.type]}`, box), resultBlock(l)); nextBar(w);
-    } }, optEl(o))));
+      if (ok) new Set(so.alts.map(a => a.type)).forEach(t => logE('snd', t, true)); else if (btn) logE('snd', o.type, false);
+      w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : btn ? `正解は緑の文です。赤い所の音がちがいます：${SND_NAME[o.type]}` : '正解は緑の文です。', box), resultBlock(l)); nextBar(w);
+    };
+    opts.forEach(o => box.append(h('button', { class: 'opt big', onclick: e => answer(o, e.currentTarget) }, optEl(o))));
     w.append(box);
-    setBar(w, h('button', { class: 'btn ghost', onclick: () => [...box.children].find((b, k) => opts[k] !== null)?.click() }, 'わからない'));
+    setBar(w, h('button', { class: 'btn ghost', onclick: () => answer(undefined) }, 'わからない'));
   },
 
   // 小さな音のちがいが作れない文：ほかの文からえらぶ（前のやり方）
@@ -1289,18 +1323,17 @@ const EX = {
     w.append(playerEl(l));
     w.append(h('div', { class: 'qtitle' }, 'どの文が聞こえた？'));
     const box = h('div', { class: 'opts' });
-    for (const o of opts) {
-      const b = h('button', { class: 'opt big', onclick: () => {
-        const ok = o === l;
-        box.querySelectorAll('.opt').forEach(x => x.disabled = true);
-        b.classList.add(ok ? 'right' : 'wrong'); box.children[opts.indexOf(l)].classList.add('right');
-        finish(l, 'oido', ok);
-        w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : '正解は緑の文です', box), resultBlock(l)); nextBar(w);
-      } }, o.t);
-      box.append(b);
-    }
+    const answer = (o, btn) => {
+      if (box.classList.contains('answered')) return;
+      const ok = o === l;
+      box.classList.add('answered'); box.querySelectorAll('.opt').forEach(x => x.disabled = true);
+      if (btn) btn.classList.add(ok ? 'right' : 'wrong'); box.children[opts.indexOf(l)].classList.add('right');
+      finish(l, 'oido', ok);
+      w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : '正解は緑の文です', box), resultBlock(l)); nextBar(w);
+    };
+    for (const o of opts) box.append(h('button', { class: 'opt big', onclick: e => answer(o, e.currentTarget) }, o.t));
     w.append(box);
-    setBar(w, h('button', { class: 'btn ghost', onclick: () => [...box.children].find((b, k) => opts[k] !== l)?.click() }, 'わからない'));
+    setBar(w, h('button', { class: 'btn ghost', onclick: () => answer(null) }, 'わからない'));
   },
 
   gramatica(l, w) {
@@ -1321,18 +1354,20 @@ const EX = {
     const sc = h('div', { class: 'card' }, sentenceEl(l, { hl: [g[1], g[2]] }));
     w.append(sc);
     const box = h('div', { class: 'opts' });
-    for (const o of opts) box.append(h('button', { class: 'opt', onclick: e => {
+    const answer = (o, btn) => {
+      if (box.classList.contains('answered')) return;
       const ok = o === G[1];
-      box.querySelectorAll('.opt').forEach(b => { b.disabled = true; if (b.textContent === G[1]) b.classList.add('right'); });
-      if (!ok) e.currentTarget.classList.add('wrong');
+      box.classList.add('answered'); box.querySelectorAll('.opt').forEach(b => { b.disabled = true; if (b.textContent === G[1]) b.classList.add('right'); });
+      if (btn && !ok) btn.classList.add('wrong');
       finish(l, 'gramatica', ok); logE('gram', g[0], ok);
-      w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : 'ちょっとちがいます', sc));
+      w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : btn ? 'ちょっとちがいます' : '正解は緑の意味です', sc));
       w.append(h('div', { class: 'card' }, h('div', { class: 'row', style: 'gap:8px' }, lvBadge(G[3]), h('b', {}, G[0])), h('p', { style: 'margin:6px 0 10px' }, G[2]),
         h('button', { class: 'btn sm', html: ICON.book + '<span>くわしく</span>', onclick: () => grammarSheet(g[0]) })));
       w.append(resultBlock(l, { hl: [g[1], g[2]] })); nextBar(w);
-    } }, o));
+    };
+    for (const o of opts) box.append(h('button', { class: 'opt', onclick: e => answer(o, e.currentTarget) }, o));
     w.append(box);
-    setBar(w, h('button', { class: 'btn ghost', onclick: () => [...box.children].find(b => b.textContent !== G[1])?.click() }, 'わからない'));
+    setBar(w, h('button', { class: 'btn ghost', onclick: () => answer(null) }, 'わからない'));
   },
 
   shadowing(l, w) { shadowingUI(l, w, true); },
@@ -1424,25 +1459,32 @@ const EX = {
       shuffle(V.filter(([, x]) => near(x))).slice(0, 20).forEach(([, x]) => add(x.v.r));
     }
     const ans = opts[0], order = shuffle(opts);
-    w.append(playerEl(l));
+    // 読みの問題では、音声が答えを言ってしまうので、答えたあとで流す
+    const pl = playerEl(l, { autoplay: write });
+    if (!write) pl.style.display = 'none';
+    w.append(pl);
     w.append(h('div', { class: 'qtitle' }, write ? `「${t.r}」を漢字で書くと？` : `「${t.s}」の読み方は？`));
+    if (!write) w.append(h('div', { class: 'small muted', style: 'margin:-6px 2px 8px' }, '音声は答えたあとで流れます。'));
     const sc = h('div', { class: 'card' }, write ? sentenceEl(l, { blank: ti, blankText: t.r, tap: false }) : sentenceEl(l, { hl: [ti, ti], tap: false }),
       h('div', { class: 'small muted', style: 'margin-top:6px' }, v.g[0]));
     w.append(sc);
     const box = h('div', { class: 'opts' });
-    for (const o of order) box.append(h('button', { class: 'opt big', onclick: e => {
+    const answer = (o, btn) => {
+      if (box.classList.contains('answered')) return;
       const ok = o === ans;
-      box.querySelectorAll('.opt').forEach(b => { b.disabled = true; if (b.textContent === ans) b.classList.add('right'); });
-      if (!ok) e.currentTarget.classList.add('wrong');
+      box.classList.add('answered'); box.querySelectorAll('.opt').forEach(b => { b.disabled = true; if (b.textContent === ans) b.classList.add('right'); });
+      if (btn && !ok) btn.classList.add('wrong');
+      if (!write) { pl.style.display = ''; pl.play(); }
       finish(l, 'kanji', ok); logE('word', t.b, ok);
       [...new Set(t.b)].filter(isKanji).forEach(c => logE('kanji', c, ok));
       w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : `正解は「${ans}」`, sc));
       w.append(h('div', { class: 'card' }, h('div', { class: 'row', style: 'gap:10px;align-items:baseline' }, h('b', { style: 'font-size:22px' }, t.s), h('span', { class: 'muted' }, t.r)),
         h('div', { class: 'small', style: 'margin:4px 0' }, v.g.slice(0, 2).join('; ')), v.ja ? h('div', { class: 'small muted' }, v.ja) : null, kanjiChips(t.b)));
       w.append(resultBlock(l, { hl: [ti, ti] })); nextBar(w);
-    } }, o));
+    };
+    for (const o of order) box.append(h('button', { class: 'opt big', onclick: e => answer(o, e.currentTarget) }, o));
     w.append(box);
-    setBar(w, h('button', { class: 'btn ghost', onclick: () => [...box.children].find(b => b.textContent !== ans)?.click() }, 'わからない'));
+    setBar(w, h('button', { class: 'btn ghost', onclick: () => answer(null) }, 'わからない'));
   },
 
   accent(l, w) {
@@ -1453,17 +1495,19 @@ const EX = {
     const [t, ti] = cands.find(([t]) => t.b === tw) || (homo.length && Math.random() < 0.6 ? homo : cands.filter(([t]) => !S.known.has(t.b)).concat(cands))[0];
     const a = vocabOf(l, t).a, n = moraeOf(t.r).length, name = pitchName(a, n);
     // 選択肢：拍の数に合うパターン（平板・頭高・中高…・尾高）から4つまで
-    const all = [...Array(n + 1).keys()];
-    const opts = shuffle(n + 1 <= 4 ? all : [a, ...shuffle(all.filter(x => x !== a && x <= 1)), ...shuffle(all.filter(x => x > 1 && x !== a))].slice(0, 4));
+    // 助詞が続かないときは尾高を出さない（平板と同じに聞こえるので）
+    const all = [...Array(n + 1).keys()].filter(x => x !== n || particleAfter(l, ti));
+    const opts = shuffle(all.length <= 4 ? all : [a, ...shuffle(all.filter(x => x !== a && x <= 1)), ...shuffle(all.filter(x => x > 1 && x !== a))].slice(0, 4));
     w.append(playerEl(l));
     w.append(h('div', { class: 'qtitle' }, `「${t.s}」のアクセントはどれ？`));
     const sc = h('div', { class: 'card' }, sentenceEl(l, { hl: [ti, ti], tap: false }));
     w.append(sc);
     const box = h('div', { class: 'opts pitchopts' });
-    opts.forEach(o => box.append(h('button', { class: 'opt', onclick: e => {
+    const answer = (o, btn) => {
+      if (box.classList.contains('done')) return;
       const ok = o === a;
       box.classList.add('done'); box.querySelectorAll('.opt').forEach((b, k) => { b.disabled = true; if (opts[k] === a) b.classList.add('right'); });
-      if (!ok) e.currentTarget.classList.add('wrong');
+      if (btn && !ok) btn.classList.add('wrong');
       finish(l, 'accent', ok); logE('pitch', name, ok);
       w.append(verdict(ok ? 'ok' : 'bad', ok ? `正解！ ${name}` : `正解は「${name}」`, box));
       const others = homophones(t.r).filter(x => x.b !== t.b);
@@ -1475,9 +1519,10 @@ const EX = {
           others.slice(0, 4).map(x => h('div', { class: 'pitchrow' }, h('b', { style: 'min-width:3em' }, x.b), h('span', { html: pitchSvg(t.r, x.a) }), h('span', { class: 'small muted' }, pitchName(x.a, n) + (x.a === a ? '（同じ）' : ''))))) : null,
         h('p', { class: 'small muted', style: 'margin:8px 0 0' }, '辞書（東京式）のアクセントです。文の中や、キャラクターの話し方で変わることもあります。')));
       w.append(resultBlock(l, { hl: [ti, ti] })); nextBar(w);
-    } }, h('span', { html: pitchSvg(t.r, o, true) }), h('span', { class: 'pname' }, pitchName(o, n)))));
+    };
+    opts.forEach(o => box.append(h('button', { class: 'opt', onclick: e => answer(o, e.currentTarget) }, h('span', { html: pitchSvg(t.r, o, true) }), h('span', { class: 'pname' }, pitchName(o, n)))));
     w.append(box);
-    setBar(w, h('button', { class: 'btn ghost', onclick: () => [...box.children].find((b, k) => opts[k] !== a)?.click() }, 'わからない'));
+    setBar(w, h('button', { class: 'btn ghost', onclick: () => answer(null) }, 'わからない'));
   },
 };
 
@@ -1493,7 +1538,8 @@ function shadowingUI(l, w, inRound) {
   const status = h('div', { class: 'small muted', style: 'margin:8px 2px;text-align:center' }, '何回でも聞いてから「録音」を押してね。');
   const out = h('div');
   w.append(h('div', { class: 'row', style: 'margin:10px 0' }, h('span', { class: 'small muted' }, 'やり方：'), modeSel), status, out);
-  if (inRound) setBar(w, recBtn); else setBar(w, recBtn);
+  // ラウンドの中では、録音できないとき（マイクがない・話せない場所）にとばせるように
+  if (inRound) setBar(w, h('button', { class: 'btn ghost', onclick: () => { stopRecording(); nextItem(); } }, 'とばす'), recBtn); else setBar(w, recBtn);
   let origP = null;
   const getOrig = () => origP || (origP = dbGet('clips', l.id).then(b => JA.analyze(b, l.st - (l.cs || 0), l.en - (l.cs || 0))));
   getOrig().catch(() => { });
@@ -1520,11 +1566,13 @@ function shadowingUI(l, w, inRound) {
       clearTimeout(timer); REC = null; stream.getTracks().forEach(t => t.stop());
       recBtn.classList.remove('pulse'); recBtn.innerHTML = ICON.mic + '<span>もう一度録音</span>';
       if (recog) { try { recog.stop(); } catch (e) { } await new Promise(r => setTimeout(r, 700)); }
+      if (!out.isConnected) return; // もう別の画面（とばした・戻った）：前の録音の結果は出さない
       status.innerHTML = '<span class="spinner"></span> 分析中…';
       const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
       try {
         const [o, u] = await Promise.all([getOrig(), JA.analyze(blob)]);
         const res = JA.compareShadow(o, u);
+        if (!out.isConnected) return;
         status.textContent = '';
         renderShadowResult(l, out, res, blob, pl, heard, recErr, inRound, w);
         out.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -1584,7 +1632,7 @@ function renderShadowResult(l, out, res, blob, pl, heard, recErr, inRound, w) {
   if (inRound) {
     const e = ROUND.log.find(x => x.line === l);
     if (!e) finish(l, 'shadowing', total >= 70 ? true : total < 45 ? false : null, total); else e.score = Math.max(e.score || 0, total);
-    setBar(w, recBtn, h('button', { class: 'btn primary', onclick: nextItem }, ROUND.i >= ROUND.n ? '結果を見る' : '次へ'));
+    setBar(w, recBtn, h('button', { class: 'btn primary', onclick: nextItem }, nextLabel()));
   }
 }
 function smooth(arr) {
