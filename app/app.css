@@ -232,7 +232,7 @@ select{font:inherit;padding:8px 10px;border-radius:12px;border:1px solid var(--l
 a.btn{text-decoration:none;color:inherit}
 
 /* セクション切り替え */
-.segs{display:grid;grid-template-columns:1fr 1fr;gap:4px;background:var(--surface2);border-radius:14px;padding:4px;margin:4px 0 6px}
+.segs{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;background:var(--surface2);border-radius:14px;padding:4px;margin:4px 0 6px}
 .seg{border:0;background:transparent;border-radius:11px;padding:9px 8px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;color:var(--muted)}
 .seg svg{width:18px;height:18px}
 .seg.on{background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
@@ -450,3 +450,87 @@ select{-webkit-appearance:none;appearance:none;padding-right:34px;background-ima
 .numin:focus{outline:2px solid var(--accent);outline-offset:0}
 /* 全画面の字幕の大きさ（設定） */
 :root[data-sub="s"]{--subk:.8} :root[data-sub="m"]{--subk:1} :root[data-sub="l"]{--subk:1.3}
+
+/* ---- 3 sections on a narrow phone */
+@media (max-width:440px){.seg{font-size:12px;padding:9px 2px;gap:5px;letter-spacing:-.02em}.seg span{white-space:nowrap}.seg svg{display:none}}
+/* ---- conjugation breakdown and grammar in the word sheet */
+.infl{margin:8px 0 6px}
+.ichain{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;align-items:stretch}
+.istep{display:inline-flex;flex-direction:column;align-items:flex-start;gap:1px;border:1px solid var(--line);background:var(--surface2);border-radius:10px;padding:5px 9px;font:inherit;color:var(--text);text-align:left}
+.istep.base{background:var(--accent-soft);border-color:var(--accent)}
+.istep.link{cursor:pointer;border-color:var(--accent)}
+.istep .ip{font-family:var(--ja);font-size:16px;font-weight:700}
+.istep .il{font-size:11.5px;color:var(--muted)}
+.tgram{display:grid;gap:6px;margin:8px 0}
+.tgr{border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:8px 11px;text-align:left;cursor:pointer;color:var(--text);font:inherit}
+.tgr b{font-family:var(--ja)}
+.wtag{display:inline-block;font-size:11px;font-weight:700;color:var(--t3);background:var(--t3s);border-radius:6px;padding:1px 6px;margin-right:6px}
+/* ---- novel exercises */
+.opt.nopt{font-family:var(--ja);font-size:17px;line-height:1.6}
+.nctx{font-family:var(--ja);font-size:15px;color:var(--muted);line-height:1.6;margin-bottom:4px}
+.jlist{display:grid;gap:8px;min-height:60px;padding:10px;border-radius:14px;background:var(--surface2);border:2px dashed var(--line);margin-bottom:10px}
+.jlist.pool{background:transparent;border:0;padding:0}
+.jlist .ph{color:var(--muted);font-size:14px;align-self:center}
+.jitem{display:flex;gap:10px;align-items:flex-start;text-align:left;border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:10px 12px;cursor:pointer;box-shadow:var(--shadow);color:var(--text);font:inherit}
+.jitem .jt{font-family:var(--ja);font-size:16px;line-height:1.6}
+.jn{flex:none;width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:13px;font-weight:800;display:inline-flex;align-items:center;justify-content:center;margin-top:2px}
+.jn.ok{background:var(--ok)} .jn.bad{background:var(--bad)}
+.jres{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--line)}
+.jres:last-child{border-bottom:0}
+.jres .sentence{font-size:17px;line-height:1.7}
+/* ---- novel shelf and volume */
+.epc.nv{width:118px}
+.epc.nv .th{aspect-ratio:2/3;background-size:cover;background-position:center}
+.epc.nv .th.bookcover{font-size:12px}
+.epc.nv .meta b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ncont{display:flex;gap:12px;align-items:center;cursor:pointer;padding:12px}
+.ncv,.nvc{flex:none;width:64px;aspect-ratio:2/3;border-radius:8px;background-size:cover;background-position:center;overflow:hidden}
+.nvc{width:110px}
+.ncv.bookcover,.nvc.bookcover{display:flex;flex-direction:column;justify-content:flex-end;padding:6px;background:linear-gradient(150deg,#2b3f63,#6d58a8 60%,#b04a6b);color:#fff;font-size:10px}
+.ncm,.nvm{flex:1;min-width:0}
+.ncm b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ncgo{color:var(--accent)} .ncgo svg{width:26px;height:26px}
+.bar{height:5px;background:var(--surface2);border-radius:5px;margin:6px 0 2px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+.nvhead{display:flex;gap:14px;align-items:flex-start}
+.nvhead h2{margin:2px 0;font-size:18px;line-height:1.35}
+.nch{display:flex;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+.nch:last-child{border-bottom:0}
+.nchm{flex:1;min-width:0;cursor:pointer}
+.nchm b{font-family:var(--ja)}
+.nchb{display:flex;gap:6px;align-items:center;flex:none}
+.nchb .chip{padding:5px 10px;font-size:13px}
+/* ---- reader */
+.nreader{--nfs:19px}
+.nprog{height:3px;background:var(--surface2);border-radius:3px;overflow:hidden;margin:-4px 0 12px}
+.nprog i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
+.npage{font-family:var(--ja);font-size:var(--nfs);line-height:1.95;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;min-height:55vh}
+.npage .np{margin:0 0 .55em;text-indent:1em}
+.npage .np.dq{text-indent:0}
+.npage .sentence{display:inline;font-size:inherit;line-height:inherit}
+.npage .sentence:has(ruby){line-height:inherit}
+.npage .sentence .w{padding:0;border-radius:4px}
+.npage .sentence.nmark{background:var(--hl);color:var(--hl-ink);border-radius:4px}
+.npage ruby rt{font-size:max(.45em,9px)}
+.nchtitle{font-size:calc(var(--nfs) * 1.15);font-weight:800;margin:4px 0 18px;text-indent:0}
+.nh{text-align:center;font-weight:700;margin:1.2em 0 .8em;color:var(--muted)}
+.nbr{height:1.4em}
+.nimgw{text-align:center;margin:8px 0}
+.nimg{max-width:100%;max-height:78vh;border-radius:8px;box-shadow:var(--shadow)}
+.nend{text-indent:0;margin-top:24px}
+/* 縦書き（紙の本のように） */
+.wrap.has-bar.nreader.tate{padding-bottom:0}
+.nreader.tate .nprog{direction:rtl}
+.npage.tate{writing-mode:vertical-rl;text-orientation:mixed;width:100%;min-height:0;overflow-x:auto;overflow-y:hidden;line-height:1.8;overscroll-behavior:contain}
+.npage.tate .np{margin:0;text-indent:1em}
+.npage.tate .np.dq,.npage.tate .np.cont{text-indent:0}
+.npage.tate .nchtitle{margin:0 0 0 1.1em;padding-top:1em}
+.npage.tate .nh{margin:0 .8em;padding-top:3em;text-align:start}
+.npage.tate .nbr{height:auto;width:1.2em}
+.npage.tate .nimgw,.npage.tate .nendw{writing-mode:horizontal-tb;width:100%;height:100%;margin:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.npage.tate .nimg{max-height:100%;max-width:100%;object-fit:contain}
+.npage.tate .nend{margin:0;width:100%;line-height:1.6}
+.tcy{text-combine-upright:all}
+.npn{flex:1;font-variant-numeric:tabular-nums;font-weight:500}
+.npn b{font-weight:800}
+.noaudio{display:none}

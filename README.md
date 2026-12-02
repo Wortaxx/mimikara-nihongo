@@ -4,7 +4,7 @@
 
 # 耳から日本語 · Mimikara Nihongo
 
-### Learn Japanese by ear, from the anime and audiobooks you actually watch and listen to.
+### Learn Japanese from the anime, audiobooks and light novels you actually watch, listen to and read.
 
 https://github.com/user-attachments/assets/ad7c62be-9691-4050-81fc-b96afe129e3f
 
@@ -20,9 +20,9 @@ https://github.com/user-attachments/assets/ad7c62be-9691-4050-81fc-b96afe129e3f
 
 <br>
 
-Mimikara Nihongo ("Japanese from your ears") turns **your own anime episodes and Japanese audiobooks** into bite-sized listening practice.
+Mimikara Nihongo ("Japanese from your ears") turns **your own anime episodes, Japanese audiobooks and light novels** into bite-sized listening and reading practice.
 
-A Python script on your PC cuts every subtitle line into its own clip, analyses the sentence (words, readings, meanings, JLPT grammar, difficulty) and packs each episode into a `.zip`. The web app on your phone imports those packs and turns them into drills with spaced repetition, a reader, a vocabulary list, word flashcards, progress charts and one-tap Anki cards.
+A Python script on your PC cuts every subtitle line into its own clip (or splits an `.epub` light novel into chapters and sentences), analyses the sentence (words, readings, meanings, JLPT grammar, difficulty) and packs each episode into a `.zip`. The web app on your phone imports those packs and turns them into drills with spaced repetition, a reader, a vocabulary list, word flashcards, progress charts and one-tap Anki cards.
 
 > [!NOTE]
 > Everything runs in the browser and is stored on your phone. It works offline, and there is no account or server. The app's interface is in Japanese, for immersion; this README gives the English meaning of every button you need.
@@ -47,6 +47,7 @@ A Python script on your PC cuts every subtitle line into its own clip, analyses 
 | 🎁 | **Yearly wrap-up** | Every January, a story-style summary of your year (days, hours, anime, audiobooks, words) that you can save as a PDF. |
 | 🗂️ | **Anki** | Turn any line into an Anki card with its video, pitch accent and definitions, via `.apkg` or straight into AnkiDroid. |
 | 📕 | **Audiobooks** | Japanese audiobooks become the same drills, plus whole-chapter listening with a live transcript, paragraph listening and a reader. |
+| 📘 | **Light novels** | Read your `.epub` light novels page by page in vertical text, like a Japanese paper book, with their illustrations, and pick up on the same page next time. Tap any word for a Yomitan-style popup (dictionary, conjugation breakdown, grammar), send words or sentences to Anki, and take a quiz on each chapter. |
 | 💾 | **Backup** | Save and restore your progress as a small file. |
 
 ## 🧠 How it works
@@ -58,9 +59,11 @@ flowchart LR
     A["🎬 Anime episode<br/>.mkv / .mp4"] --> R["run_all.py<br/>clips · words · grammar · difficulty"]
     B["📝 Japanese subtitles<br/>.srt / .ass"] --> R
     C["🎧 Audiobook<br/>one audio file per chapter"] --> W["audiobook.py<br/>Whisper transcription · clips"]
+    E["📘 Light novel<br/>.epub"] --> N["novel.py<br/>chapters · sentences · illustrations"]
   end
   R --> Z[("📦 .zip packs")]
   W --> Z
+  N --> Z
   subgraph Phone["📱 Your phone"]
     direction TB
     APP["耳から日本語<br/>web app · works offline"] <--> DB[("Browser storage<br/>clips and progress")]
@@ -69,8 +72,8 @@ flowchart LR
   APP -- "＋ Anki" --> K["🗂️ AnkiDroid / Anki"]
 ```
 
-1. **On your PC**, a Python script reads your video and its Japanese subtitles (or an audiobook, which it transcribes with Whisper), cuts one clip per sentence and analyses every sentence: words, readings, meanings, JLPT grammar and difficulty.
-2. Each episode or chapter becomes a **`.zip` pack** that you copy to your phone.
+1. **On your PC**, a Python script reads your video and its Japanese subtitles (or an audiobook, which it transcribes with Whisper, or an `.epub` light novel), cuts one clip per sentence and analyses every sentence: words, readings, meanings, JLPT grammar and difficulty.
+2. Each episode, chapter or light-novel volume becomes a **`.zip` pack** that you copy to your phone.
 3. **The app** imports the packs into the browser's storage, so everything works offline, and turns them into drills, a reader and Anki cards.
 
 ---
@@ -85,12 +88,14 @@ flowchart LR
   - [Learning tools](#learning-tools-学ぶ): [Reader](#reader-読む) · [Furigana](#furigana) · [Word details](#word-details) · [Your own dictionaries](#your-own-dictionaries-yomitan) · [Search](#search-検索) · [Kanji sheet](#kanji-sheet) · [Grammar details](#grammar-details) · [Vocabulary](#vocabulary-単語帳) · [Grammar list](#grammar-list-文法リスト)
   - [Progress](#progress-記録) · [Yearly wrap-up](#yearly-wrap-up-年間まとめ) · [Anki](#anki) · [Settings](#settings-設定) · [Light and dark themes](#light-and-dark-themes)
   - [Audiobooks](#audiobooks-オーディオブック): [Audiobook tab](#audiobook-tab) · [Chapter listening](#chapter-listening-章リスニング) · [Paragraph listening](#paragraph-listening-段落リスニング) · [Chapter reader](#chapter-reader-読む)
+  - [Light novels](#light-novels-ラノベ): [Bookshelf](#bookshelf) · [Novel reader](#novel-reader) · [Yomitan-style word popup](#yomitan-style-word-popup) · [Chapter quizzes](#chapter-quizzes-章のテスト) · [Word cards in Anki](#word-cards-in-anki)
 - [📱 Install the app on your phone](#-install-the-app-on-your-phone)
 - [🚀 Quick start](#-quick-start)
 - [🔧 Setup guide](#-setup-guide)
   - [1. Install the PC tools](#1-install-the-pc-tools)
   - [2. Create episode packs (.zip)](#2-create-episode-packs-zip)
   - [3. Create audiobook packs (optional)](#3-create-audiobook-packs-optional)
+  - [3b. Create light novel packs (optional)](#3b-create-light-novel-packs-optional)
   - [4. Open the app on your phone](#4-open-the-app-on-your-phone)
   - [5. Import the packs](#5-import-the-packs)
   - [6. Set up Anki](#6-set-up-anki)
@@ -113,7 +118,7 @@ flowchart LR
   <img src="docs/screenshots/02-home-practice.png" width="260" alt="Practice modes">
 </p>
 
-- **Anime / Audiobook tabs** (アニメ / オーディオブック). Each tab has its own episodes, drills and stats.
+- **Anime / Audiobook / Light novel tabs** (アニメ / オーディオブック / ラノベ). Each tab has its own episodes, drills and stats.
 - **Today's progress.** A ring shows today's answers against your daily goal, next to the number of sentences practised, your accuracy, the sentences due for review and your day streak (日連続). Tap the card to open the [progress screen](#progress-記録).
 - **Difficulty filter** (むずかしさ: easy / normal / hard). The script gives each sentence a difficulty level. The number on the right is how many sentences match your filters.
 - **Today's weak points** (今日の弱点). Once the app has seen you make mistakes, a card lists what you get wrong most (a kind of sound, a pitch pattern, grammar patterns, words and lines), and **弱点を練習する** starts a round built from exactly those. See [Today's weak points](#todays-weak-points-今日の弱点).
@@ -467,7 +472,7 @@ Open it with the ⚙ button on the home screen. Settings are grouped into cards,
 | | 全画面の字幕の大きさ | Size of the Japanese subtitles when watching an episode full screen: 小 (small), 中 (medium, the default) or 大 (large). |
 | | テーマ | Theme: auto (follows the phone), light or dark. |
 | **AnkiDroid に直接追加** | すぐ AnkiDroid に入れる | Send cards straight to AnkiDroid when you tap ＋. See [Set up Anki](#6-set-up-anki). |
-| **ライブラリ** (library) | | Your imported episodes and chapters, and how much storage the app is using. The 🗑 button deletes one; **＋ アニメ（.zip）** and **＋ 本の章（.zip）** import more. |
+| **ライブラリ** (library) | | Your imported episodes and chapters, and how much storage the app is using. Light novels are grouped by volume. The 🗑 button deletes one; **＋ アニメ（.zip）**, **＋ 本の章（.zip）** and **＋ ラノベ（.zip）** import more. |
 | **バックアップ** (backup) | 記録を保存 / 記録をもどす | Save or restore your progress. See [Back up your progress](#7-back-up-your-progress). |
 
 ### Light and dark themes
@@ -518,7 +523,49 @@ Open it with **練習** next to any paragraph in the chapter reader. Listen to t
   <img src="docs/screenshots/28-book-reader.png" width="260" alt="Audiobook chapter reader">
 </p>
 
-The whole chapter, grouped by paragraph. **最初から聞く** plays the chapter from start to finish, sentence by sentence: the current sentence is highlighted and the page scrolls along with it. Tap any sentence to continue from there, step back or forward one sentence with ⏮ ⏭, listen to a single paragraph (聞く) or practise it (練習). **文字をかくす** hides the text so you can listen first, and The speed button slows the audio down or speeds it up.
+The whole chapter, grouped by paragraph. **最初から聞く** plays the chapter from start to finish, sentence by sentence: the current sentence is highlighted and the page scrolls along with it. Tap any sentence to continue from there, step back or forward one sentence with ⏮ ⏭, listen to a single paragraph (聞く) or practise it (練習). **文字をかくす** hides the text so you can listen first, and the speed button slows the audio down or speeds it up.
+
+### Light novels (ラノベ)
+
+The ラノベ tab is for **reading**. A light novel in `.epub` format becomes a pack in which every chapter is split into sentences and analysed like the anime (words, readings, meanings, JLPT grammar, difficulty), together with the book's illustrations. There is no audio, so this tab has the reading drills plus a few made for following a story. How to create the packs is explained in [Create light novel packs](#3b-create-light-novel-packs-optional).
+
+#### Bookshelf
+
+Each volume has a card with its cover and how much of it you have read. The **続きを読む** ("continue reading") card on the home screen opens the book you read last, on the page where you stopped. Tap a volume to see its chapters: how far you got in each one, **練習** to include or exclude a chapter from the drills, and **テスト** for a [quiz on that chapter](#chapter-quizzes-章のテスト). By default the drills use the chapters you have started reading.
+
+#### Novel reader
+
+- **Like a Japanese paper book (縦書き).** The text runs in vertical lines read from top to bottom, and the lines go from right to left. Furigana sit to the right of the kanji, and short numbers and 「!?」 are set upright across the line (縦中横). Pages also turn the Japanese way: swipe right (or press ← on a PC) for the next page, and the progress bar fills from right to left. The chapter title comes after the opening illustration, as in the book.
+- Each illustration gets its own page. Every page is filled to fit your screen and text size, so the number of pages depends on the phone.
+- **Your place is saved on every page.** Close the app on page 20, open the book tomorrow and you are back on page 20. If you rotate the phone or change the text size, the pages are cut again and you stay on the same sentence.
+- Tap the page number to jump anywhere in the chapter with a slider, or to another chapter. The **Aa** button switches between vertical and horizontal text (縦書き), turns furigana on or off and sets the text size (小・中・大・特大). In horizontal mode, pages hold a fixed amount of text and turn left to right.
+- At the end of a chapter, choose **この章のテスト** (a quiz on this chapter) or **次の章へ** (next chapter).
+
+#### Yomitan-style word popup
+
+Tap any word for the same [word details](#word-details) as everywhere else (reading, pitch accent, meanings from JMdict or [your own dictionaries](#your-own-dictionaries-yomitan), kanji), plus two things that work like the Yomitan browser extension:
+
+- **Conjugation breakdown.** For a conjugated verb or adjective, the popup shows the dictionary form and each piece added to it. For example, 食べさせられなかった becomes 食べる → ＋させ (causative) → ＋られ (passive) → ＋なかっ (negative) → ＋た (past). It also recognises 〜ている, 〜てしまう / 〜ちゃう, 〜ておく, 〜てみる, 〜てくれる, 〜たら, 〜ば, 〜ても and the imperative and volitional forms. Tap a step to open its grammar entry, when it has one.
+- **Grammar in this part of the sentence** (この部分の文法): the JLPT patterns that include the word you tapped. Tap one for its explanation and examples.
+
+Long-press a sentence to see its grammar and add it to Anki.
+
+#### Chapter quizzes (章のテスト)
+
+Read a chapter, then test yourself on it, either from the card at the end of the chapter or from the **テスト** button next to it. The quiz uses only that chapter's sentences and leans towards the story:
+
+| Drill | What you do |
+|---|---|
+| **次の文** (next sentence) | Read a few sentences and choose the one that comes next. |
+| **話の順番** (story order) | Put sentences from the chapter in the order they appear. |
+| **言葉の意味** (word meaning) | Choose the meaning of a word in its sentence. |
+| 穴埋め · 並べ替え · 文法 · 漢字 | The usual [fill in the blank](#fill-in-the-blank-穴埋め), [sentence order](#sentence-order-並べ替え), [grammar](#grammar-文法) and [kanji](#kanji-漢字) drills. |
+
+The same drills, and a mixed mode, are also on the ラノベ home screen, using all the chapters you have chosen. In the results, **本文で読む** opens any sentence in the reader, on its page.
+
+#### Word cards in Anki
+
+In the word popup, **言葉をカードに** adds a card for that word and **文をカードに** adds one for the whole sentence. A word card's front is the sentence with the word in **bold**; the back has the word's meaning, the sentence's grammar and where it comes from (book and chapter). Light-novel cards go to the deck `耳から日本語::ライトノベル`, and anime and audiobook cards to `::アニメ` and `::オーディオブック`. Word cards work for anime and audiobook lines too. Export them as an `.apkg` or send them straight to AnkiDroid, as described in [Set up Anki](#6-set-up-anki).
 
 ---
 
@@ -714,6 +761,37 @@ python audiobook.py "C:\Audiobooks\MyBook\mp3"
 
 </details>
 
+### 3b. Create light novel packs (optional)
+
+Give it one `.epub` file, or a folder with one `.epub` per volume:
+
+```bash
+python novel.py "C:\LightNovels\MySeries"
+```
+
+- Chapters are taken from the book's table of contents; the cover, the contents page and the colophon are skipped.
+- Readings that the book gives as furigana (character names, unusual readings) replace the guessed ones.
+- One `.zip` per volume, with its illustrations, is written to `<project>\paquetes\novelas\<series>\`. A volume takes about ten seconds; its size depends on the illustrations (around 15 MB is typical).
+- Volumes that already have a pack are skipped; `--rehacer` builds them again.
+
+<details>
+<summary><b>Options</b></summary>
+
+<br>
+
+| Option | Effect |
+|---|---|
+| `--solo 1 3` | Only these volume numbers. |
+| `--serie "Name"` | Series name, used for the folder. By default it is taken from the book. |
+| `--id NV1` | Short ID for the volume (only with a single `.epub`). By default it is made from the title. |
+| `--salida "D:\packs"` | Write the packs somewhere else. |
+| `--rehacer` | Rebuild packs that already exist. |
+
+</details>
+
+> [!NOTE]
+> Only `.epub` files without DRM can be read. The script tells you when a book is encrypted and skips it.
+
 ### 4. Open the app on your phone
 
 The app in the `app/` folder is a set of static files with no build step. **You can simply use the published copy at [wortaxx.github.io/mimikara-nihongo/app/](https://wortaxx.github.io/mimikara-nihongo/app/)** and [install it](#-install-the-app-on-your-phone): your episodes and progress stay on your phone either way. Host your own copy only if you want to change the code.
@@ -745,7 +823,7 @@ On the PC, open `http://localhost:8000` and everything works, including the micr
 ### 5. Import the packs
 
 1. Copy the `.zip` files to your phone, using a USB cable, Google Drive or anything else. Each anime episode is about 20 MB.
-2. In the app, tap **＋ エピソードを追加** at the end of the episode shelf, or go to **⚙ 設定 → ライブラリ → ＋ アニメ（.zip）**. For audiobooks, use **＋ 章を追加** on the オーディオブック tab or **＋ 本の章（.zip）** in the library.
+2. In the app, tap **＋ エピソードを追加** at the end of the episode shelf, or go to **⚙ 設定 → ライブラリ → ＋ アニメ（.zip）**. For audiobooks, use **＋ 章を追加** on the オーディオブック tab or **＋ 本の章（.zip）** in the library; for light novels, **＋ 巻を追加** on the ラノベ tab or **＋ ラノベ（.zip）**.
 3. Select one or more `.zip` files. The clips are copied into the app's storage, so the `.zip` files can be deleted afterwards.
 
 To remove an episode or chapter, go to **⚙ 設定 → ライブラリ** and tap its 🗑 button. This deletes its sentences and clips.
@@ -897,6 +975,7 @@ Then rebuild your packs with `--rehacer` so the new patterns are detected in the
 │   ├── run_all.py          Processes a whole anime folder → one .zip per episode
 │   ├── process.py          Processes one episode
 │   ├── audiobook.py        Processes an audiobook → one .zip per chapter
+│   ├── novel.py            Processes .epub light novels → one .zip per volume
 │   ├── yomitan_import.py   Converts a Yomitan dictionary export into dicts.sqlite (optional)
 │   ├── yomi.py             Looks words up in dicts.sqlite for the packs
 │   ├── grammar_jlpt.py     Grammar definitions (N5–N1)
@@ -909,7 +988,7 @@ Then rebuild your packs with `--rehacer` so the new patterns are detected in the
 ## 🔒 Privacy and copyright
 
 - The app has no backend. Nothing leaves your device, with three exceptions: the optional speech recognition used for the shadowing pronunciation score (the browser's own service), IMABI links when you open them, and AnkiConnect, which stays on the same phone.
-- **The repository contains no anime or audiobook content.** `paquetes/` is excluded in `.gitignore`. Only process media you own, and don't publish the generated packs, since they contain copyrighted clips and subtitles.
+- **The repository contains no anime, audiobook or light novel content.** `paquetes/` is excluded in `.gitignore`. Only process media you own, and don't publish the generated packs, since they contain copyrighted clips, subtitles and text.
 - The screenshots in this README show a few frames and subtitle lines from *Frieren: Beyond Journey's End* (葬送のフリーレン) and a few lines from the audiobook of *Your Name.* (小説 君の名は。) purely to illustrate how the app works. They are © their respective owners. The progress numbers in the screenshots are demo data.
 
 ## 🙏 Credits

@@ -195,6 +195,9 @@ async function importZip(file, onStatus, kind) {
   let Z;
   try { Z = await zipIndex(file); } catch (e) { throw ZIP_BAD(); }
   const names = [...Z.keys()], text = async n => (await zipBlob(file, Z.get(n))).text();
+  const novelNames = names.filter(n => /^novel\/[^/]+\.json$/.test(n)).sort();
+  if (novelNames.length) return importNovel(file, Z, names, novelNames, onStatus, kind);
+  if (kind === 'novel') throw new Error('これはラノベの .zip ではありません（PC の novel.py で作った .zip を選んでください）。');
   const jsonName = names.find(n => n.endsWith('episode.json'));
   if (!jsonName) throw new Error('.zip の中に episode.json がありません。');
   const ep = JSON.parse(await text(jsonName));
@@ -221,6 +224,27 @@ async function importZip(file, onStatus, kind) {
   await dbPut('eps', ep);
   delete S.thumbs[ep.ep]; await dbPut('kv', S.thumbs, 'thumbs');
   return { ep: ep.ep, lines: ep.lines.length, clips: n };
+}
+// ラノベの巻：章ごとの JSON（novel/<章>.json）と挿絵（img/<巻>/<名前>）。挿絵は clips に '<巻>#img/<名前>' で保存
+async function importNovel(file, Z, names, novelNames, onStatus, kind) {
+  if (kind && kind !== 'novel') throw new Error('これはラノベの .zip です。「ラノベ」から読み込んでください。');
+  const text = async n => (await zipBlob(file, Z.get(n))).text();
+  const dictName = names.find(n => /(^|\/)dict\.json$/.test(n));
+  if (dictName) { onStatus('辞書を保存中…'); await saveYomi(JSON.parse(await text(dictName))); }
+  const imgs = names.filter(n => /^img\/[^/]+\/[^/]+\.(jpe?g|png|gif|webp)$/i.test(n));
+  let k = 0;
+  for (const n of imgs) {
+    const [, vid, name] = n.split('/'), ext = name.split('.').pop().toLowerCase();
+    await dbPut('clips', await zipBlob(file, Z.get(n), ext === 'png' ? 'image/png' : ext === 'gif' ? 'image/gif' : ext === 'webp' ? 'image/webp' : 'image/jpeg'), `${vid}#img/${name}`);
+    onStatus(`挿絵を保存中… ${++k}/${imgs.length}`);
+  }
+  let first = null, lines = 0;
+  for (const [i, n] of novelNames.entries()) {
+    onStatus(`章を保存中… ${i + 1}/${novelNames.length}`);
+    const ep = JSON.parse(await text(n));
+    await dbPut('eps', ep); lines += ep.lines.length; first = first || ep;
+  }
+  return { ep: first.ep, lines, clips: imgs.length, book: first.book, chapters: novelNames.length };
 }
 // Yomitan の辞書：言葉は 'w:言葉' → [[辞書名, html], …]、漢字は 'k:字' → [音, 訓, 意味, JLPT, 画数, 学年]
 async function saveYomi(D) {
@@ -259,12 +283,16 @@ async function deleteEpisode(epId) {
   await tx('clips', 'readwrite', s => { for (const l of ep.lines) s.delete(l.id); s.delete(epId + '#full'); });
   await tx('eps', 'readwrite', s => { s.delete(epId); });
   delete S.thumbs[epId]; await dbPut('kv', S.thumbs, 'thumbs');
+  if (ep.type === 'novel') await tx('kv', 'readwrite', s => s.delete('tp:' + epId));   // 縦書きのページ割り
+  delete S.eps[epId];   // 巻の最後の章かどうかを下で調べるため（あとで loadAll がすべて読み直す）
+  if (ep.type === 'novel' && !Object.values(S.eps).some(e => e.ep !== epId && e.vol === ep.vol))
+    await tx('clips', 'readwrite', s => { s.delete(IDBKeyRange.bound(ep.vol + '#img/', ep.vol + '#img/\uffff')); });
 }
 
 // エピソードのサムネイル（クリップの1コマ）
 const thumbBusy = new Set();
 async function makeThumb(epId) {
-  if (epType(S.eps[epId]) === 'book') return null;
+  if (epType(S.eps[epId]) !== 'anime') return null;
   if (S.thumbs[epId] || thumbBusy.has(epId)) return S.thumbs[epId];
   thumbBusy.add(epId);
   try {
@@ -348,7 +376,7 @@ function weakPlan() {
     const has = (l, typ) => l.tk.some(t => CONTENT_P.includes(t.p) && t.r && moraeOf(t.r).length >= 2 && soundAlikes(t.r).some(([, y]) => y === typ));
     for (let k = 0; k < 4; k++) { const typ = W.snd[k % W.snd.length][0]; add('oido', P.slice(0, 400).find(l => !used.has(l.id) && ELIG.oido(l) && has(l, typ)), { snd: typ }); }
   }
-  if (W.pitch.length) {                                    // アクセントの型
+  if (W.pitch.length && SEC() !== 'novel') {               // アクセントの型
     const pn = W.pitch[0][0];
     for (let k = 0; k < 2; k++) {
       const l = P.find(l => !used.has(l.id) && accentCands(l).some(([t]) => pitchName(vocabOf(l, t).a, moraeOf(t.r).length) === pn));
@@ -386,15 +414,24 @@ function streak() {
 const flatLen = l => l.t.replace(/[\s、。！？…～〜・「」（）!?]/g, '').length;
 const isShort = l => flatLen(l) < 4;
 const durOf = l => (l.en - l.st) / 1000;
-const SEC = () => S.settings.section === 'book' ? 'book' : 'anime';
-const epType = e => (e && e.type === 'book') ? 'book' : 'anime';
+const SECS = ['anime', 'book', 'novel'];
+const SEC = () => SECS.includes(S.settings.section) ? S.settings.section : 'anime';
+const epType = e => e && (e.type === 'book' || e.type === 'novel') ? e.type : 'anime';
 const isBook = l => epType(S.eps[l.ep]) === 'book';
+const isNovel = l => epType(S.eps[l.ep]) === 'novel';
+const hasAudio = l => !isNovel(l);   // ラノベの文には音声がない
 const secEpIds = (sec = SEC()) => Object.keys(S.eps).filter(id => epType(S.eps[id]) === sec);
 const secLines = (sec = SEC()) => S.lines.filter(l => epType(S.eps[l.ep]) === sec);
-const selEps = () => { const ids = secEpIds(); const s = S.settings.eps.filter(e => ids.includes(e)); return s.length ? s : ids; };
-function pool() {
-  const eps = selEps();
-  return S.lines.filter(l => eps.includes(l.ep) && S.settings.lv.includes(l.lv || 1) && (S.settings.short || !isShort(l)));
+// 練習に使う話・章：選んだもの。ラノベで何も選んでいなければ、読み始めた章（まだなければ全部）
+const selEps = () => {
+  const ids = secEpIds(); const s = S.settings.eps.filter(e => ids.includes(e)); if (s.length) return s;
+  if (SEC() === 'novel') { const read = ids.filter(id => (S.settings.nread || {})[id] != null); if (read.length) return read; }
+  return ids;
+};
+function pool(only) {   // only：その章だけ（章のテスト。むずかしさで絞らない）
+  if (only) return S.lines.filter(l => l.ep === only && (S.settings.short || !isShort(l)));
+  const eps = new Set(selEps());
+  return S.lines.filter(l => eps.has(l.ep) && S.settings.lv.includes(l.lv || 1) && (S.settings.short || !isShort(l)));
 }
 const CONTENT_P = ['v', 'adj', 'adjna', 'n', 'adv'];
 const vocabOf = (l, t) => { const e = S.eps[l.ep]; return e && e.vocab && e.vocab[t.b]; };
@@ -411,16 +448,23 @@ const accentCands = l => l.tk.map((t, i) => [t, i]).filter(([t, i]) => {
 });
 // 漢字の練習に使える言葉：辞書形のまま出てきた、漢字をふくむ言葉（読みと意味がわかるもの）
 const kanjiCands = l => l.tk.map((t, i) => [t, i]).filter(([t]) => CONTENT_P.includes(t.p) && t.s === t.b && t.r && moraeOf(t.r).length >= 2 && [...t.s].some(isKanji) && vocabOf(l, t)?.g?.length);
+// ラノベ：意味をきく言葉（意味がわかる内容語）
+const IMI_SKIP = new Set('する いる ある なる いう 言う 思う 来る 行く こと もの ところ よう そう これ それ あれ ここ そこ どこ この その あの 自分 今日 本当'.split(' '));
+const imiCands = l => l.tk.map((t, i) => [t, i]).filter(([t]) => CONTENT_P.includes(t.p) && !t.nz && !IMI_SKIP.has(t.b) && [...t.s].length >= 2 && vocabOf(l, t)?.g?.length);
+const nextLine = l => { const e = S.eps[l.ep]; return e && e.lines[l.i + 1]; };
 const ELIG = {
-  dictado: l => flatLen(l) >= 2 && flatLen(l) <= 40,
+  dictado: l => hasAudio(l) && flatLen(l) >= 2 && flatLen(l) <= 40,
   hueco: l => blankCands(l).length > 0 && l.tk.filter(t => t.p !== 'sp' && t.p !== 'sym').length >= 2,
   ordenar: l => l.ch && l.ch.length >= 3 && l.ch.length <= 9,
-  oido: l => flatLen(l) >= 4,
+  oido: l => hasAudio(l) && flatLen(l) >= 4,
   gramatica: l => l.gr && l.gr.some(g => gQuiz(g[0])),
-  shadowing: l => durOf(l) >= 0.8 && durOf(l) <= 12 && flatLen(l) >= 3,
-  accent: l => accentCands(l).length > 0,
+  shadowing: l => hasAudio(l) && durOf(l) >= 0.8 && durOf(l) <= 12 && flatLen(l) >= 3,
+  accent: l => hasAudio(l) && accentCands(l).length > 0,
   kanji: l => kanjiCands(l).length > 0,
-  deep: l => durOf(l) >= 1.2 && durOf(l) <= 12 && flatLen(l) >= 6,
+  deep: l => hasAudio(l) && durOf(l) >= 1.2 && durOf(l) <= 12 && flatLen(l) >= 6,
+  tsugi: l => isNovel(l) && flatLen(l) >= 5 && !!nextLine(l) && flatLen(nextLine(l)) >= 5 && flatLen(nextLine(l)) <= 70,
+  junban: l => isNovel(l) && flatLen(l) >= 10 && flatLen(l) <= 60 && S.eps[l.ep].lines.length >= 40,
+  imi: l => imiCands(l).length > 0,
 };
 function weightOf(l) {
   const p = S.prog[l.id]; if (!p) return 1.5;
@@ -447,7 +491,7 @@ function posIndex() {
 }
 function pickLine(kind, avoid) {
   const E = eligible(kind);
-  const c = pool().filter(l => E.has(l) && !avoid.has(l.id));
+  const c = pool(ROUND && ROUND.only).filter(l => E.has(l) && !avoid.has(l.id));
   if (!c.length) return null;
   let tot = 0; const ws = c.map(l => (tot += weightOf(l)));
   const r = Math.random() * tot; return c[ws.findIndex(w => w >= r)];
@@ -456,7 +500,7 @@ function pickLine(kind, avoid) {
 // ================= 文の表示（ふりがなは設定でオン） =================
 const furiHtml = t => t.f.map(([a, r]) => r ? `<ruby>${esc(a)}<rt>${esc(r)}</rt></ruby>` : esc(a)).join('');
 function sentenceEl(l, opts = {}) {
-  const el = h('div', { class: 'sentence' });
+  const el = h(opts.tag || 'div', { class: 'sentence' });
   l.tk.forEach((t, i) => {
     if (t.p === 'sp') { el.append('　'); return; }
     if (opts.blank === i) { el.append(h('span', { class: 'blank' }, opts.blankText || '？')); return; }
@@ -489,10 +533,16 @@ function allVocab() {
 }
 const isKanji = c => /[一-鿿々]/.test(c);
 const lineStatus = l => { const p = S.prog[l.id]; return !p ? ['まだ', ''] : p.ivl >= 7 ? ['覚えた', 'ok'] : p.due <= Date.now() ? ['復習', 'due'] : ['練習中', 'mid']; };
-// 例文の行：再生ボタン（その場でクリップ）＋文＋翻訳
-function exRow(x, hl, extra) {
+// 例文の再生ボタン（その場でクリップを出す）。ラノベの文は音声がないので、本文を開くボタン
+function playBtn(x) {
+  if (isNovel(x)) return h('button', { class: 'iconbtn play', 'aria-label': '本文で読む', html: ICON.book, onclick: () => go('nread', { ep: x.ep, line: x.i }) });
   const pb = h('button', { class: 'iconbtn play', 'aria-label': '再生', html: ICON.play });
   pb.onclick = () => { const a = h('div'); pb.closest('.ex').after(a); a.append(playerEl(x)); pb.disabled = true; };
+  return pb;
+}
+// 例文の行：再生ボタン（その場でクリップ）＋文＋翻訳
+function exRow(x, hl, extra) {
+  const pb = playBtn(x);
   return h('div', { class: 'ex' }, pb, h('div', { style: 'flex:1;min-width:0' }, sentenceEl(x, { hl, tap: true }),
     x.es ? h('div', { class: 'small muted', style: 'font-family:system-ui' }, x.es) : null, extra || null));
 }
@@ -572,23 +622,95 @@ function wordSheetBase(base, t, l) {
     h('div', { class: 'rd' }, ['読み：' + ((v && v.r) || (t && t.r) || '―'), POS_JA[p] || ''].filter(Boolean).join('　・　')),
     v && v.a != null && v.r ? pitchRow(v.r, v.a, v.aa) : null,
     p !== 'pn' ? kanjiChips(base) : null,
-    t && t.b && t.b !== t.s ? h('div', { class: 'small muted' }, `この文では「${t.s}」`) : null,
+    l && t ? inflEl(l, t) : t && t.b && t.b !== t.s ? h('div', { class: 'small muted' }, `この文では「${t.s}」`) : null,
+    l && t ? tokGrammarEl(l, t) : null,
     v && v.g && v.g.length ? h('ol', { class: 'jmg' }, v.g.map(g => h('li', {}, g))) :
       h('p', { class: 'muted jmg' }, p === 'pn' ? '人や場所などの名前です。' : p === 'prt' || p === 'aux' ? '文法の言葉です。文の「文法」ボタンで説明を見られます。' : '辞書にのっていません。'),
-    h('p', { class: 'small muted' }, `エピソードの中で ${count} 回。`, h('span', { class: 'jmg' }, '意味は JMdict（英語）より。')),
+    h('p', { class: 'small muted' }, `${SEC() === 'novel' ? '本' : 'エピソード'}の中で ${count} 回。`, h('span', { class: 'jmg' }, '意味は JMdict（英語）より。')),
   );
   const dictSlot = h('div'); box.append(dictSlot);
   dictBlocks(base).then(el => { if (el) { dictSlot.replaceWith(el); box.querySelectorAll('.jmg').forEach(x => x.remove()); } });
-  if (l) dictSlot.before(h('div', { class: 'row', style: 'gap:10px;align-items:center;margin:2px 0 8px' }, h('span', { class: 'small muted' }, 'この文を'), ankiBtn(l)));
+  if (l) dictSlot.before(h('div', { class: 'row', style: 'gap:8px;align-items:center;margin:2px 0 8px;flex-wrap:wrap' }, h('span', { class: 'small muted' }, 'Anki'),
+    ankiBtn(l, 'sent'), canKnow ? ankiBtn(l, 'word', base) : null));
   if (ex.length > 1 || (ex.length && !l)) {
     box.append(h('div', { class: 'section-title', style: 'margin-top:4px' }, '例文'));
     for (const x of ex.filter(x => x !== l).slice(0, 5)) {
-      const pb = h('button', { class: 'iconbtn play', 'aria-label': '再生', html: ICON.play });
-      pb.onclick = () => { const a = h('div'); pb.closest('.ex').after(a); a.append(playerEl(x)); pb.disabled = true; };
+      const pb = playBtn(x);
       box.append(h('div', { class: 'ex' }, pb, h('div', { style: 'flex:1' }, sentenceEl(x, { hl: [x.tk.findIndex(y => y.b === base), x.tk.findIndex(y => y.b === base)], tap: false }), x.es ? h('div', { class: 'small muted', style: 'font-family:system-ui' }, x.es) : null)));
     }
   }
   sheet(box);
+}
+// ================= 活用の説明（Yomitan のように：食べさせられなかった ← 食べる＋させる＋られる＋ない＋た） =================
+// 助動詞など（辞書形）→ [名前, 文法リストの id]
+const INFL = {
+  ない: ['否定'], ぬ: ['否定（〜ん・〜ず）', 'zu'], た: ['過去・完了'], ます: ['ていねい', 'masu'], です: ['ていねい'],
+  たい: ['希望', 'tai'], たがる: ['希望（人の）', 'garu'], れる: ['受け身・可能・尊敬', 'passive'], られる: ['受け身・可能・尊敬', 'passive'],
+  せる: ['使役', 'causative'], させる: ['使役', 'causative'], しめる: ['使役（かたい）', 'causative'], う: ['意志・推量', 'volitional'], よう: ['意志・推量', 'volitional'],
+  まい: ['否定の意志・推量'], ちゃう: ['〜てしまう（くだけた）', 'teshimau'], じゃう: ['〜てしまう（くだけた）', 'teshimau'],
+  とく: ['〜ておく（くだけた）', 'teoku'], どく: ['〜ておく（くだけた）', 'teoku'], らしい: ['推量（〜らしい）'], べし: ['当然（〜べき）'], やがる: ['悪く言う（〜やがる）'],
+};
+// 〜て／〜で のあとに来る補助の動詞
+const AFTER_TE = {
+  いる: ['〜ている（進行・状態）', 'teiru'], 居る: ['〜ている（進行・状態）', 'teiru'], しまう: ['〜てしまう（完了・残念）', 'teshimau'], 仕舞う: ['〜てしまう（完了・残念）', 'teshimau'],
+  おく: ['〜ておく（準備）', 'teoku'], 置く: ['〜ておく（準備）', 'teoku'], みる: ['〜てみる（ためす）', 'temiru'], 見る: ['〜てみる（ためす）', 'temiru'],
+  くる: ['〜てくる', 'tekuru'], 来る: ['〜てくる', 'tekuru'], いく: ['〜ていく', 'tekuru'], 行く: ['〜ていく', 'tekuru'], ある: ['〜てある（結果）', 'tearu'],
+  くれる: ['〜てくれる', 'tekureru'], くださる: ['〜てくださる', 'tekureru'], 下さる: ['〜てくださる', 'tekureru'], もらう: ['〜てもらう', 'tekureru'], 貰う: ['〜てもらう', 'tekureru'],
+  いただく: ['〜ていただく', 'tekureru'], 頂く: ['〜ていただく', 'tekureru'], あげる: ['〜てあげる', 'tekureru'], やる: ['〜てやる', 'tekureru'], ほしい: ['〜てほしい'], 欲しい: ['〜てほしい'],
+};
+// 動詞・形容詞のうしろにつながっている部分。{ chain: [{s: 形, l: 名前, g: 文法 id}], span: [最初, 最後] } か null
+function inflChain(l, i) {
+  const T = l.tk, t = T[i];
+  if (!t || !['v', 'adj'].includes(t.p)) return null;
+  const out = [];
+  if (t.cf === 'imp') out.push({ s: '', l: '命令形', g: 'imperative' });
+  if (t.cf === 'vol') out.push({ s: '', l: '意志形', g: 'volitional' });
+  let j = i + 1, end = i;
+  const add = (s, info, k) => { out.push({ s, l: info[0], g: info[1] }); end = k; };
+  while (j < T.length) {
+    const x = T[j];
+    if (x.p === 'aux' || (x.p === 'adj' && x.nz && x.b === 'ない')) {
+      let info = INFL[x.b];
+      if (x.b === 'た' || x.b === 'だ') info = /^[たっ]?[だた]ら/.test(x.s) ? ['条件（〜たら）', 'tara'] : x.b === 'だ' && !(T[j - 1] && T[j - 1].p === 'v') ? null : ['過去・完了'];
+      if (!info) break;
+      add(x.s, info, j); j++;
+      if (x.cf === 'cond' && T[j] && T[j].s === 'ば') { add('ば', ['条件（〜ば）', 'ba'], j); j++; }
+      continue;
+    }
+    if (x.p === 'prt' && x.s === 'ば') { add('ば', ['条件（〜ば）', 'ba'], j); break; }
+    if (x.p === 'prt' && (x.s === 'て' || x.s === 'で')) {
+      const y = T[j + 1];
+      if (y && ['v', 'adj'].includes(y.p) && AFTER_TE[y.b]) { add(x.s + y.s, AFTER_TE[y.b], j + 1); j += 2; continue; }
+      if (y && y.p === 'prt' && y.s === 'も') { add(x.s + 'も', ['〜ても（逆接）', 'temo'], j + 1); break; }
+      add(x.s, ['て形（つなぐ・理由・順番）'], j); break;
+    }
+    if (x.p === 'prt' && (x.s === 'たり' || x.s === 'だり')) { add(x.s, ['〜たり（例をあげる）', 'tari'], j); break; }
+    break;
+  }
+  return out.length ? { chain: out, span: [i, end] } : null;
+}
+const closeSheets = () => document.querySelectorAll('.sheet-bg').forEach(x => x.remove());
+function inflEl(l, t) {
+  const i = l.tk.indexOf(t), ch = i >= 0 ? inflChain(l, i) : null;
+  if (!ch) return t.b && t.b !== t.s ? h('div', { class: 'small muted' }, `この文では「${t.s}」`) : null;
+  const surf = l.tk.slice(ch.span[0], ch.span[1] + 1).map(x => x.s).join('');
+  return h('div', { class: 'infl' }, h('div', { class: 'small muted' }, `この文では「${surf}」`),
+    h('div', { class: 'ichain' }, h('span', { class: 'istep base' }, h('span', { class: 'ip' }, t.b), h('span', { class: 'il' }, '辞書形')),
+      ch.chain.map(c => { const ok = c.g && S.grammar[c.g];
+        return h(ok ? 'button' : 'span', { class: 'istep' + (ok ? ' link' : ''), onclick: ok ? () => { closeSheets(); grammarSheet(c.g); } : null },
+          c.s ? h('span', { class: 'ip' }, '＋' + c.s) : null, h('span', { class: 'il' }, c.l)); })));
+}
+// その言葉（と活用の部分）にかかっている文法
+function tokGrammarEl(l, t) {
+  const i = l.tk.indexOf(t); if (i < 0) return null;
+  const ch = inflChain(l, i), [a, b] = ch ? ch.span : [i, i], seen = new Set();
+  const gs = (l.gr || []).filter(g => S.grammar[g[0]] && g[1] <= b && g[2] >= a && !seen.has(g[0]) && seen.add(g[0]))
+    .sort((x, y) => gBasic(x[0]) - gBasic(y[0]) || lvRank(gLv(y[0])) - lvRank(gLv(x[0])));
+  if (!gs.length) return null;
+  return h('div', { class: 'tgram' }, h('div', { class: 'small muted' }, 'この部分の文法（タップでくわしく）'),
+    gs.slice(0, 6).map(g => { const G = S.grammar[g[0]];
+      return h('button', { class: 'tgr', onclick: () => { closeSheets(); grammarSheet(g[0]); } },
+        h('div', { class: 'row', style: 'gap:6px;align-items:center' }, lvBadge(G[3]), h('b', {}, G[0])), h('div', { class: 'small' }, G[1])); }));
 }
 function toggleKnown(base) { if (S.known.has(base)) S.known.delete(base); else { S.known.add(base); activity(); logCount('known'); } saveKnown(); }
 const LEVELS = ['N5', 'N4', 'N3', 'N2', 'N1'];
@@ -612,15 +734,16 @@ function grammarSheet(gid) {
   box.append(h('div', { class: 'section-title', style: 'margin-top:16px' }, ex.length ? `エピソードの例文（${ex.length}）` : 'まだエピソードに出てきていません'));
   for (const x of ex.slice(0, 8)) {
     const gg = x.gr.find(y => y[0] === gid);
-    const pb = h('button', { class: 'iconbtn play', 'aria-label': '再生', html: ICON.play });
-    pb.onclick = () => { const a = h('div'); pb.closest('.ex').after(a); a.append(playerEl(x)); pb.disabled = true; };
+    const pb = playBtn(x);
     box.append(h('div', { class: 'ex' }, pb, h('div', { style: 'flex:1' }, sentenceEl(x, { hl: [gg[1], gg[2]], tap: false }), x.es ? h('div', { class: 'small muted', style: 'font-family:system-ui' }, x.es) : null)));
   }
   sheet(box);
 }
-const epLabel = ep => { const e = S.eps[ep]; if (e && e.type === 'book') return e.title || ep; const m = /S(\d+)E(\d+)/.exec(ep); return m ? `${+m[1]}期 第${+m[2]}話` : ep; };
+const epLabel = ep => { const e = S.eps[ep]; if (e && (e.type === 'book' || e.type === 'novel')) return e.title || ep; const m = /S(\d+)E(\d+)/.exec(ep); return m ? `${+m[1]}期 第${+m[2]}話` : ep; };
 const trLabel = l => (S.eps[l.ep] && S.eps[l.ep].tlang === 'en') ? '翻訳（英語）' : '翻訳';
 const fmtTime = ms => { const s = Math.floor(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+// 文の出どころ：アニメ・本は「話・時間」、ラノベは「本・章」
+const srcLabel = l => { const e = S.eps[l.ep]; return e && e.type === 'novel' ? `${e.book}・${e.title}` : `${epLabel(l.ep)}・${fmtTime(l.st)}`; };
 function resultBlock(l, extra = {}) {
   const box = h('div', { class: 'card' });
   if (l.spk) box.append(h('div', { class: 'spk' }, l.spk));
@@ -631,9 +754,10 @@ function resultBlock(l, extra = {}) {
     const gl = l.gr.filter(g => S.grammar[g[0]] && !gBasic(g[0]) && !seen.has(g[0]) && seen.add(g[0])).sort((a, b) => lvRank(gLv(b[0])) - lvRank(gLv(a[0])));
     if (gl.length) box.append(h('div', { class: 'gchips' }, gl.slice(0, 8).map(g => h('button', { class: 'gchip', onclick: () => grammarSheet(g[0]) }, lvBadge(gLv(g[0])), ' ', S.grammar[g[0]][0]))));
   }
-  box.append(h('div', { class: 'meta-line' }, `${epLabel(l.ep)} ・ ${fmtTime(l.st)} ・ 言葉をタップすると意味が出ます`));
+  box.append(h('div', { class: 'meta-line' }, `${srcLabel(l)} ・ 言葉をタップすると意味が出ます`));
   box.append(h('div', { class: 'row', style: 'margin-top:10px;gap:8px;flex-wrap:wrap' }, ankiBtn(l),
-    ROUND && ROUND.mode === 'deep' ? null : h('button', { class: 'btn sm', html: ICON.headphones + '<span>じっくり聞く</span>', onclick: () => deepOne(l) })));
+    isNovel(l) ? (VIEW_NOW === 'nread' ? null : h('button', { class: 'btn sm', html: ICON.book + '<span>本文で読む</span>', onclick: () => go('nread', { ep: l.ep, line: l.i }) }))
+      : ROUND && ROUND.mode === 'deep' ? null : h('button', { class: 'btn sm', html: ICON.headphones + '<span>じっくり聞く</span>', onclick: () => deepOne(l) })));
   return box;
 }
 // ひとつの文を「じっくり聞く」（結果の画面から）
@@ -648,12 +772,20 @@ function deepOne(l) {
 const ANKI_MODEL = '耳から日本語（動画）';
 const ANKI_OLD = 'フリーレン日本語'; // 名前を変える前の .apkg で作ったノートタイプ・デッキもそのまま使う
 const ANKI_FIELDS = ['動画', '表の文', '文', '翻訳', '単語', '文法', '出典'];
-const ankiDeck = (book, base = '耳から日本語') => `${base}::${book ? 'オーディオブック' : 'アニメ'}`;
+const ANKI_KIND = { anime: 'アニメ', book: 'オーディオブック', novel: 'ライトノベル' };
+const ankiDeck = (kind, base = '耳から日本語') => `${base}::${ANKI_KIND[kind] || 'アニメ'}`;
+const wkey = (l, base) => `w:${l.id}:${base}`;   // 言葉のカード（文の中のその言葉）
 const ankiOpt = () => S.settings.anki || (S.settings.anki = { text: false, fmt: 'video' });
 const ankiClipName = l => l.id + (isBook(l) ? '.m4a' : '.mp4');
-const ankiTags = l => [isBook(l) ? 'オーディオブック' : 'アニメ', l.ep];
-function ankiFields(l, opt, name) {
-  const words = l.tk.filter(t => CONTENT_P.includes(t.p) && (vocabOf(l, t)?.g?.length || vocabOf(l, t)?.ja)).filter((t, i, a) => a.findIndex(x => x.b === t.b) === i)
+const ankiTags = (l, base) => [ANKI_KIND[epType(S.eps[l.ep])], l.ep, ...(base ? ['単語'] : [])];
+// 言葉のカードのおもて：文の中のその言葉（活用した形ぜんぶ）を太字に
+function markSentence(l, base) {
+  const i = l.tk.findIndex(t => t.b === base); if (i < 0) return esc(l.t);
+  const ch = inflChain(l, i), [a, b] = ch ? ch.span : [i, i];
+  return l.tk.map((t, k) => (k === a ? '<b>' : '') + esc(t.p === 'sp' ? '　' : t.s) + (k === b ? '</b>' : '')).join('');
+}
+function ankiFields(l, opt, name, base) {
+  const words = (base ? l.tk.filter(t => t.b === base).slice(0, 1) : l.tk.filter(t => CONTENT_P.includes(t.p))).filter(t => vocabOf(l, t)?.g?.length || vocabOf(l, t)?.ja).filter((t, i, a) => a.findIndex(x => x.b === t.b) === i)
     .map(t => {
       const v = vocabOf(l, t), acc = v.a != null ? ` <small>[${(v.aa || [v.a]).join('/')}] ${pitchName(v.a, moraeOf(v.r || '').length)}</small>` : '';
       return `<b>${esc(t.b)}</b>（${esc(v.r)}）${acc}${v.g && v.g.length ? '：' + esc(v.g[0]) : ''}`
@@ -662,7 +794,8 @@ function ankiFields(l, opt, name) {
   const seenG = new Set();
   const gram = (l.gr || []).filter(g => S.grammar[g[0]] && !gBasic(g[0]) && !seenG.has(g[0]) && seenG.add(g[0])).map(g => `<b>${esc(gLv(g[0]))} ${esc(S.grammar[g[0]][0])}</b>：${esc(S.grammar[g[0]][1])}`).join('<br>');
   const media = !name ? '' : (isBook(l) || opt.fmt === 'sound') ? `[sound:${name}]` : `<video src="${name}" controls autoplay playsinline></video>`;
-  return [media, opt.text ? esc(l.t) : '', esc(l.t), esc(l.es || ''), words, gram, `${epLabel(l.ep)}・${fmtTime(l.st)}`];
+  const front = base ? markSentence(l, base) : (opt.text || isNovel(l)) ? esc(l.t) : '';
+  return [media, front, esc(l.t), esc(l.es || ''), words, gram, srcLabel(l)];
 }
 
 // AnkiConnect Android（スマホの中で動く AnkiDroid 用の AnkiConnect）に直接送る
@@ -678,50 +811,53 @@ async function ankiConnect(action, params = {}) {
 }
 const blobB64 = b => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1] || ''); fr.onerror = () => rej(fr.error); fr.readAsDataURL(b); });
 const ANKI_READY = {}; // 一度確認できたデッキとノートタイプ（本／アニメ別）
-async function ankiCheck(book) {
-  if (ANKI_READY[book]) return ANKI_READY[book];
+async function ankiCheck(kind) {
+  if (ANKI_READY[kind]) return ANKI_READY[kind];
   const [models, decks] = await Promise.all([ankiConnect('modelNames'), ankiConnect('deckNames')]);
   const model = [ANKI_MODEL, ANKI_OLD + '（動画）'].find(m => models.includes(m));
-  const deck = [ankiDeck(book), ankiDeck(book, ANKI_OLD)].find(d => decks.includes(d));
-  if (!model || !deck) throw new Error(`AnkiDroid に「${ankiDeck(book)}」デッキがありません。先に「Anki」画面で .apkg を一度作って、AnkiDroid に読み込んでください。`);
-  return (ANKI_READY[book] = { model, deck });
+  if (!model) throw new Error(`AnkiDroid にノートタイプ「${ANKI_MODEL}」がありません。先に「Anki」画面で .apkg を一度作って、AnkiDroid に読み込んでください。`);
+  let deck = [ankiDeck(kind), ankiDeck(kind, ANKI_OLD)].find(d => decks.includes(d));
+  if (!deck) { deck = ankiDeck(kind); await ankiConnect('createDeck', { deck }); }   // ノートタイプがあれば、デッキはここで作る
+  return (ANKI_READY[kind] = { model, deck });
 }
-async function ankiSendLive(l) {
-  const { model, deck } = await ankiCheck(isBook(l));
-  const clip = await dbGet('clips', l.id);
+async function ankiSendLive(l, base = null) {
+  const key = base ? wkey(l, base) : l.id;
+  const { model, deck } = await ankiCheck(epType(S.eps[l.ep]));
+  const clip = hasAudio(l) ? await dbGet('clips', l.id) : null;
   let name = '';
   if (clip) {
     const r = await ankiConnect('storeMediaFile', { filename: ankiClipName(l), data: await blobB64(clip) });
     name = typeof r === 'string' && r ? r : ankiClipName(l); // AnkiDroid はファイル名に数字を足すことがある
   }
-  const vals = ankiFields(l, ankiOpt(), name);
-  await ankiConnect('addNote', { note: { deckName: deck, modelName: model, fields: Object.fromEntries(ANKI_FIELDS.map((f, i) => [f, vals[i]])), tags: ankiTags(l), options: { allowDuplicate: true } } });
-  S.ankiDone.add(l.id); S.ankiQ.delete(l.id); saveAnki(l.id);
+  const vals = ankiFields(l, ankiOpt(), name, base);
+  await ankiConnect('addNote', { note: { deckName: deck, modelName: model, fields: Object.fromEntries(ANKI_FIELDS.map((f, i) => [f, vals[i]])), tags: ankiTags(l, base), options: { allowDuplicate: true } } });
+  S.ankiDone.add(key); S.ankiQ.delete(key); saveAnki(key);
 }
 
 // Anki に送る文を選ぶボタン
 const saveAnki = id => { dbPut('kv', [...S.ankiQ], 'ankiq'); dbPut('kv', [...S.ankiDone], 'ankidone'); if (id) dispatchEvent(new CustomEvent('ankichange', { detail: id })); };
-function ankiBtn(l, small = false) { // small: true＝アイコンだけ、'top'＝上のバー用の短いラベル
-  const top = small === 'top'; if (top) small = false;
+function ankiBtn(l, small = false, base = null) { // small: true＝アイコンだけ、'top'＝上のバー用の短いラベル、'sent'／'word'＝辞書の「文」「言葉」
+  const top = small === 'top', lab = small === 'sent' ? '文' : small === 'word' ? '言葉' : null; if (top || lab) small = false;
+  const key = base ? wkey(l, base) : l.id;
   const b = h('button', { class: 'ankib' + (small ? ' sm' : ''), 'aria-label': 'Anki に追加' });
   const live = () => S.settings.ankiLive;
   const draw = () => {
-    const on = S.ankiQ.has(l.id), done = S.ankiDone.has(l.id);
+    const on = S.ankiQ.has(key), done = S.ankiDone.has(key);
     b.classList.toggle('on', on || (live() && done)); b.classList.toggle('done', done && !on && !live());
-    b.innerHTML = (on || (live() && done) ? ICON.check : ICON.plus) + (small ? '' : `<span>${top ? 'Anki' :
+    b.innerHTML = (on || (live() && done) ? ICON.check : ICON.plus) + (small ? '' : `<span>${top ? 'Anki' : lab ? (on || done ? `${lab}：追加済み` : `${lab}をカードに`) :
       live() ? (done ? 'AnkiDroid に追加済み' : on ? '未送信（「Anki」画面から送る）' : 'Anki に追加')
         : on ? 'Anki に追加済み' : done ? 'Anki（書き出し済み）' : 'Anki に追加'}</span>`);
   };
   b.onclick = async e => {
     e.stopPropagation();
-    if (!live()) { if (S.ankiQ.has(l.id)) S.ankiQ.delete(l.id); else { S.ankiQ.add(l.id); buzz(15); logCount('anki'); } saveAnki(l.id); draw(); return; }
-    if (S.ankiDone.has(l.id)) { toast('この文はもう AnkiDroid に入っています。'); return; }
+    if (!live()) { if (S.ankiQ.has(key)) S.ankiQ.delete(key); else { S.ankiQ.add(key); buzz(15); logCount('anki'); } saveAnki(key); draw(); return; }
+    if (S.ankiDone.has(key)) { toast(base ? 'この言葉はもう AnkiDroid に入っています。' : 'この文はもう AnkiDroid に入っています。'); return; }
     b.disabled = true; b.innerHTML = '<span class="spinner"></span>' + (small ? '' : '<span>送信中…</span>');
-    try { await ankiSendLive(l); buzz(15); logCount('anki'); toast('AnkiDroid に追加しました'); }
-    catch (err) { S.ankiQ.add(l.id); saveAnki(l.id); toast('送れませんでした（あとで送れるように残しました）：' + err.message, 6000); }
+    try { await ankiSendLive(l, base); buzz(15); logCount('anki'); toast('AnkiDroid に追加しました'); }
+    catch (err) { S.ankiQ.add(key); saveAnki(key); toast('送れませんでした（あとで送れるように残しました）：' + err.message, 6000); }
     b.disabled = false; draw();
   };
-  const sync = e => { if (!b.isConnected) removeEventListener('ankichange', sync); else if (e.detail === l.id) draw(); };
+  const sync = e => { if (!b.isConnected) removeEventListener('ankichange', sync); else if (e.detail === key) draw(); };
   addEventListener('ankichange', sync);
   draw(); return b;
 }
@@ -759,6 +895,7 @@ function rateChip(onChange, cls = 'chip') {
 }
 
 function playerEl(l, { autoplay = true, onended = null } = {}) {
+  if (isNovel(l)) { const box = h('div', { class: 'noaudio' }); box.play = () => { }; box.video = null; return box; }
   const vid = h('video', { playsinline: true, preload: 'auto' });
   const ld = h('div', { class: 'ld', html: '<span class="spinner"></span>' });
   if (S.thumbs[l.ep]) ld.style.backgroundImage = `linear-gradient(rgba(0,0,0,.35),rgba(0,0,0,.35)),url(${S.thumbs[l.ep]})`;
@@ -855,11 +992,11 @@ function ringSvg(frac, color, stroke = 10) {
 
 function sectionTabs() {
   const mk = (k, t, ic) => h('button', { class: 'seg' + (SEC() === k ? ' on' : ''), html: ic + `<span>${t}</span>`, onclick: () => { S.settings.section = k; saveSettings(); go('home'); } });
-  return h('div', { class: 'segs' }, mk('anime', 'アニメ', ICON.eye), mk('book', 'オーディオブック', ICON.headphones));
+  return h('div', { class: 'segs' }, mk('anime', 'アニメ', ICON.eye), mk('book', 'オーディオブック', ICON.headphones), mk('novel', 'ラノベ', ICON.book));
 }
 function viewHome() {
   const root = app(); root.innerHTML = '';
-  const book = SEC() === 'book';
+  const book = SEC() === 'book', novel = SEC() === 'novel';
   root.append(topbar('<span class="brand">耳から</span>日本語', { right: h('div', { class: 'row', style: 'gap:2px' },
     h('button', { class: 'iconbtn', 'aria-label': '検索', html: ICON.search, onclick: () => go('search') }),
     h('button', { class: 'iconbtn', 'aria-label': '設定', html: ICON.gear, onclick: () => go('settings') })) }));
@@ -868,8 +1005,9 @@ function viewHome() {
   const lines = secLines(), ids = secEpIds();
   if (!lines.length) {
     w.append(h('div', { class: 'card empty' },
-      h('h2', {}, book ? 'まだオーディオブックがありません' : 'まだエピソードがありません'),
-      h('p', { class: 'muted' }, book ? 'PCの audiobook.py で作った章の .zip を読み込んでください。音声はこのスマホの中に保存され、オフラインでも使えます。' : 'PCのスクリプトで作ったエピソードの .zip を読み込んでください。クリップはこのスマホの中に保存され、オフラインでも使えます。'),
+      h('h2', {}, novel ? 'まだラノベがありません' : book ? 'まだオーディオブックがありません' : 'まだエピソードがありません'),
+      h('p', { class: 'muted' }, novel ? 'PCの novel.py で .epub から作った巻の .zip を読み込んでください。本文と挿絵はこのスマホの中に保存され、オフラインで読めます。'
+        : book ? 'PCの audiobook.py で作った章の .zip を読み込んでください。音声はこのスマホの中に保存され、オフラインでも使えます。' : 'PCのスクリプトで作ったエピソードの .zip を読み込んでください。クリップはこのスマホの中に保存され、オフラインでも使えます。'),
       importButton()));
     { const c = installCard(); if (c) w.append(c); }
     return;
@@ -892,7 +1030,8 @@ function viewHome() {
       h('span', { class: 'small', style: 'color:var(--accent);font-weight:700' }, '記録を見る ›'))));
   { const b = wrapBanner(); if (b) w.append(b); }
   { const c = installCard(); if (c) w.insertBefore(c, w.children[1] || null); }
-  // 棚
+  // 棚（ラノベは本棚）
+  if (novel) novelHomeShelf(w); else {
   w.append(h('div', { class: 'section-title' }, book ? '章（タップで選ぶ）' : 'エピソード（タップで選ぶ）'));
   const shelf = h('div', { class: 'shelf' }); w.append(shelf);
   const drawShelf = () => {
@@ -920,6 +1059,7 @@ function viewHome() {
       h('div', { class: 'th' }, '＋'), h('div', { class: 'meta' }, h('b', {}, book ? '章を追加' : 'エピソードを追加'), h('span', {}, '.zip を読み込む')))));
   };
   drawShelf();
+  }
   // 難しさ
   const lvChips = h('div', { class: 'chips' });
   const cnt = h('span', { class: 'small muted' });
@@ -934,7 +1074,7 @@ function viewHome() {
   const m = h('div', { class: 'modes' });
   const tango = ['tango', '単語カード', `まだ覚えていない言葉を復習（今日 ${wordsDue()} 語）`, ICON.cards, 8];
   const watch = ['listen', 'エピソードを通して見る', '動画を見ながら、字幕が言葉ごとに色づく', ICON.eye, 5];
-  const modes = book ? [MODES[0], ['listen', '章リスニング', '章を最初から聞きながら、文字を追いかける', ICON.headphones, 6], ...MODES.slice(1), tango] : [...MODES, watch, tango];
+  const modes = novel ? [...NOVEL_MODES, tango] : book ? [MODES[0], ['listen', '章リスニング', '章を最初から聞きながら、文字を追いかける', ICON.headphones, 6], ...MODES.slice(1), tango] : [...MODES, watch, tango];
   for (const [id, t, d, ic, c] of modes) {
     const wide = id === 'mezcla' || id === 'listen' || id === 'tango' || id === 'deep';
     const el = h('button', { class: 'mode' + (id === 'mezcla' ? ' primary' : wide ? ' wide' : ''), style: `--c:var(--t${c});--cs:var(--t${c}s)`, onclick: () => id === 'listen' ? go('listen') : id === 'tango' ? go('wordquiz') : startRound(id) },
@@ -946,7 +1086,7 @@ function viewHome() {
   w.append(h('div', { class: 'section-title' }, '学ぶ'));
   const m2 = h('div', { class: 'modes' });
   for (const [id, t, d, ic, c] of TOOLS) m2.append(h('button', { class: 'mode', style: `--c:var(--t${c});--cs:var(--t${c}s)`, onclick: () => id === 'lector' ? go('reader') : id === 'vocab' ? go('vocab') : id === 'glist' ? go('glist') : go('ankibox') },
-    h('span', { class: 'ic', html: ic }), h('span', { class: 't' }, t), h('span', { class: 'd' }, id === 'lector' && book ? '章を段落ごとに読む・聞く' : d)));
+    h('span', { class: 'ic', html: ic }), h('span', { class: 't' }, t), h('span', { class: 'd' }, id === 'lector' && book ? '章を段落ごとに読む・聞く' : id === 'lector' && novel ? '本棚から、続きを読む' : d)));
   w.append(m2);
 }
 
@@ -957,13 +1097,13 @@ function importButton(kind = SEC(), trigger) {
     for (const f of inp.files) {
       const set = t => { status.innerHTML = '<span class="spinner"></span> ' + esc(t); };
       set(f.name + ' を読み込み中…');
-      try { const r = await importZip(f, set, kind); await loadAll(); toast(`${epLabel(r.ep)}：${r.lines} 文を読み込みました`); }
+      try { const r = await importZip(f, set, kind); await loadAll(); toast(r.book && r.chapters ? `${r.book}：${r.chapters} 章・${r.lines} 文を読み込みました` : `${epLabel(r.ep)}：${r.lines} 文を読み込みました`); }
       catch (e) { status.textContent = 'エラー：' + e.message; return; }
     }
     S.settings.section = kind; saveSettings(); await loadAll(); go('home');
   };
-  if (trigger) { trigger.onclick = () => inp.click(); return h('div', { style: trigger.classList.contains('epc') ? 'flex:none;width:150px' : '' }, trigger, inp, status); }
-  return h('div', {}, h('button', { class: 'btn primary', onclick: () => inp.click() }, kind === 'book' ? 'オーディオブックの章を読み込む（.zip）' : 'アニメのエピソードを読み込む（.zip）'), inp, status);
+  if (trigger) { trigger.onclick = () => inp.click(); return h('div', { style: trigger.classList.contains('nv') ? 'flex:none;width:118px' : trigger.classList.contains('epc') ? 'flex:none;width:150px' : '' }, trigger, inp, status); }
+  return h('div', {}, h('button', { class: 'btn primary', onclick: () => inp.click() }, kind === 'novel' ? 'ラノベの巻を読み込む（.zip）' : kind === 'book' ? 'オーディオブックの章を読み込む（.zip）' : 'アニメのエピソードを読み込む（.zip）'), inp, status);
 }
 
 const cardHead = (icon, title, c, sub) => h('div', { class: 'shead', style: `--c:var(--t${c});--cs:var(--t${c}s)` },
@@ -999,10 +1139,18 @@ function viewSettings() {
   if (!eps.length) list.append(h('div', { class: 'small muted', style: 'padding:6px 0 10px' }, 'まだ何も読み込んでいません。'));
   for (const e of eps) {
     const book = epType(e) === 'book';
+    if (e.type === 'novel') continue;   // ラノベは巻ごとにまとめて下に
     list.append(h('div', { class: 'ep' },
       h('span', { class: 'si', html: book ? ICON.headphones : ICON.film }),
       h('div', { style: 'flex:1;min-width:0' }, h('b', {}, epLabel(e.ep)), h('div', { class: 'small muted' }, `${book ? (e.book ? e.book + '・' : '') : 'アニメ・'}${e.lines.length} 文`)),
       h('button', { class: 'iconbtn del', 'aria-label': '削除', html: ICON.trash, onclick: () => confirmInline(list, e.ep) })));
+  }
+  for (const e of novelVols()) {
+    const chs = volChapters(e.vol);
+    list.append(h('div', { class: 'ep' },
+      h('span', { class: 'si', html: ICON.book }),
+      h('div', { style: 'flex:1;min-width:0' }, h('b', {}, e.book), h('div', { class: 'small muted' }, `ラノベ・${chs.length} 章・${chs.reduce((n, id) => n + S.eps[id].lines.length, 0)} 文`)),
+      h('button', { class: 'iconbtn del', 'aria-label': '削除', html: ICON.trash, onclick: () => confirmVol(list, e.vol) })));
   }
   const imp = (kind, label, icon) => importButton(kind, h('button', { class: 'btn', html: icon + `<span>${label}</span>` }));
   const used = h('div', { class: 'small muted', style: 'margin:-2px 0 6px' });
@@ -1010,8 +1158,8 @@ function viewSettings() {
     const mb = v => v >= 1e9 ? (v / 1e9).toFixed(1) + ' GB' : Math.round(v / 1e6) + ' MB';
     used.textContent = `このスマホで使っている容量：${mb(usage)}（使える量の ${Math.max(1, Math.round(100 * usage / quota))}%）。見終わったエピソードは 🗑 で消すと空きます。`;
   }).catch(() => { });
-  w.append(h('div', { class: 'card' }, cardHead(ICON.layers, 'ライブラリ', 6, `${eps.length} 件・アニメのエピソードとオーディオブックの章`), used, list,
-    h('div', { class: 'imp2' }, imp('anime', 'アニメ（.zip）', ICON.plus), imp('book', '本の章（.zip）', ICON.plus))));
+  w.append(h('div', { class: 'card' }, cardHead(ICON.layers, 'ライブラリ', 6, 'アニメのエピソード・オーディオブックの章・ラノベの巻'), used, list,
+    h('div', { class: 'imp2' }, imp('anime', 'アニメ（.zip）', ICON.plus), imp('book', '本の章（.zip）', ICON.plus), imp('novel', 'ラノベ（.zip）', ICON.plus))));
   if (INSTALL_EV && !isInstalled()) w.append(h('div', { class: 'card' }, cardHead(ICON.download, 'アプリとしてインストール', 2),
     setRow(ICON.plus, 'ホーム画面に追加', 'ブラウザではなく、ふつうのアプリのように開けます', h('button', { class: 'btn primary sm', onclick: installApp }, 'インストール'))));
   w.append(backupCard());
@@ -1020,7 +1168,7 @@ function viewSettings() {
 }
 
 // ================= アプリの更新 =================
-const APP_VERSION = 28; // sw.js の CACHE（animejp-v28）と同じ番号にする
+const APP_VERSION = 30; // sw.js の CACHE（animejp-v30）と同じ番号にする
 async function latestVersion() {
   const txt = await fetch('sw.js?nc=' + Date.now(), { cache: 'no-store' }).then(r => r.text());
   const m = txt.match(/animejp-v(\d+)/); return m ? +m[1] : 0;
@@ -1099,8 +1247,8 @@ function backupCard() {
 function ankiLiveCard() {
   const status = h('div', { class: 'small muted', style: 'margin-top:8px' });
   const test = h('button', { class: 'btn sm', onclick: async () => {
-    status.innerHTML = '<span class="spinner"></span> 確認中…'; delete ANKI_READY[SEC() === 'book'];
-    try { await ankiConnect('version'); await ankiCheck(SEC() === 'book'); status.textContent = '✓ つながりました。＋ を押すと AnkiDroid に直接入ります。'; }
+    status.innerHTML = '<span class="spinner"></span> 確認中…'; delete ANKI_READY[SEC()];
+    try { await ankiConnect('version'); await ankiCheck(SEC()); status.textContent = '✓ つながりました。＋ を押すと AnkiDroid に直接入ります。'; }
     catch (e) { status.textContent = 'エラー：' + e.message; }
   } }, '接続テスト');
   const steps = h('ol', { class: 'small', style: 'margin:8px 0 0;padding-left:20px;line-height:1.7' },
@@ -1154,13 +1302,27 @@ function confirmInline(list, ep) {
   list.after(bar);
 }
 
+function confirmVol(list, vid) {
+  document.querySelectorAll('.confirmbar').forEach(x => x.remove());
+  const chs = volChapters(vid), e = S.eps[chs[0]];
+  const bar = h('div', { class: 'verdict bad confirmbar', style: 'flex-wrap:wrap' }, `「${e.book}」（${chs.length} 章）と挿絵を削除しますか？読んだ所と練習の記録は残ります。`,
+    h('button', { class: 'btn sm danger', onclick: async () => { for (const id of chs) await deleteEpisode(id); await loadAll(); go('settings'); } }, '削除する'),
+    h('button', { class: 'btn sm ghost', onclick: () => bar.remove() }, 'やめる'));
+  list.after(bar);
+}
+
 // ================= ラウンド =================
 let ROUND = null;
 const KINDS = ['dictado', 'hueco', 'ordenar', 'oido', 'gramatica', 'shadowing', 'accent', 'kanji'];
-const KIND_NAME = { dictado: '書き取り', hueco: '穴埋め', ordenar: '並べ替え', oido: '聞き取り', gramatica: '文法', shadowing: 'シャドーイング', accent: 'アクセント', kanji: '漢字', deep: 'じっくり聞く', weak: '弱点' };
-function startRound(mode) {
+const KIND_NAME = { dictado: '書き取り', hueco: '穴埋め', ordenar: '並べ替え', oido: '聞き取り', gramatica: '文法', shadowing: 'シャドーイング', accent: 'アクセント', kanji: '漢字', deep: 'じっくり聞く', weak: '弱点', tsugi: '次の文', junban: '話の順番', imi: '言葉の意味' };
+const NOVEL_KINDS = ['tsugi', 'junban', 'imi', 'hueco', 'ordenar', 'gramatica', 'kanji'];
+// ミックスで出す練習（同じ名前を何回も入れると、よく出る）。章のテストは話の流れを多めに
+const mixKinds = () => ROUND.only ? ['tsugi', 'tsugi', 'tsugi', 'junban', 'junban', 'imi', 'imi', 'hueco', 'gramatica', 'kanji', 'ordenar']
+  : SEC() === 'novel' ? ['tsugi', 'tsugi', 'junban', 'imi', 'imi', 'hueco', 'hueco', 'ordenar', 'gramatica', 'gramatica', 'kanji', 'kanji']
+  : ['dictado', 'dictado', 'hueco', 'ordenar', 'oido', 'gramatica', 'gramatica', 'shadowing', 'accent', 'kanji'];
+function startRound(mode, opts = {}) {   // opts.only：その章だけ（ラノベの章のテスト）
   navAway();
-  if (mode === 'weak') return startWeak(); ROUND = { mode, i: 0, n: mode === 'deep' ? 3 : S.settings.roundLen, ok: 0, done: 0, used: new Set(), log: [] }; nextItem(); }
+  if (mode === 'weak') return startWeak(); ROUND = { mode, i: 0, n: mode === 'deep' ? 3 : S.settings.roundLen, ok: 0, done: 0, used: new Set(), log: [], only: opts.only || null }; nextItem(); }
 function nextItem() {
   if (ROUND.i >= ROUND.n && ROUND.parent) { ROUND = ROUND.parent; return nextItem(); } // 途中の「じっくり聞く」から、元のラウンドへ
   if (ROUND.i >= ROUND.n) return go('summary');
@@ -1170,9 +1332,9 @@ function nextItem() {
     CLEANUP.forEach(f => { try { f(); } catch (e) { } }); CLEANUP = []; stopRecording(); window.scrollTo(0, 0);
     return EX[it.kind](it.line, exShell(it.kind, it.line));
   }
-  let kind = ROUND.mode === 'mezcla' ? pick(['dictado', 'dictado', 'hueco', 'ordenar', 'oido', 'gramatica', 'gramatica', 'shadowing', 'accent', 'kanji']) : ROUND.mode;
+  let kind = ROUND.mode === 'mezcla' ? pick(mixKinds()) : ROUND.mode;
   let line = pickLine(kind, ROUND.used);
-  if (!line && ROUND.mode === 'mezcla') for (const k of shuffle(KINDS)) { line = pickLine(k, ROUND.used); if (line) { kind = k; break; } }
+  if (!line && ROUND.mode === 'mezcla') for (const k of shuffle(ROUND.only || SEC() === 'novel' ? NOVEL_KINDS : KINDS)) { line = pickLine(k, ROUND.used); if (line) { kind = k; break; } }
   if (!line) { if (!ROUND.i) { toast('今の条件では、この練習に使える文がありません。'); return go('home'); } return go('summary'); }
   ROUND.used.add(line.id); ROUND.i++;
   CLEANUP.forEach(f => { try { f(); } catch (e) { } }); CLEANUP = []; stopRecording(); window.scrollTo(0, 0);
@@ -1728,7 +1890,7 @@ function drawPitch(cv, res, l) {
 function viewSummary() {
   ROUND.finished = true;
   const root = app(); root.innerHTML = '';
-  root.append(topbar('結果', { back: true }));
+  root.append(topbar(ROUND.only && S.eps[ROUND.only] ? esc(S.eps[ROUND.only].title) + '：結果' : '結果', { back: true }));
   const w = h('div', { class: 'wrap has-bar' }); root.append(w);
   const frac = ROUND.done ? ROUND.ok / ROUND.done : 0;
   w.append(h('div', { class: 'card', style: 'text-align:center' },
@@ -1739,12 +1901,15 @@ function viewSummary() {
     h('span', { class: 'iconbtn', style: `color:${e.ok === true ? 'var(--ok)' : e.ok === false ? 'var(--bad)' : 'var(--warn)'}`, html: e.ok === true ? ICON.check : e.ok === false ? ICON.x : ICON.minus }),
     h('div', { style: 'flex:1;min-width:0' }, h('div', { class: 'spk' }, KIND_NAME[e.kind] + (e.score != null ? `・${e.score}` : '')), sentenceEl(e.line), e.line.es ? h('div', { class: 'tr' }, e.line.es) : null)));
   w.append(list);
-  setBar(w, h('button', { class: 'btn', onclick: () => go('home') }, 'ホーム'), h('button', { class: 'btn primary', onclick: () => startRound(ROUND.mode) }, 'もう1ラウンド'));
+  const only = ROUND.only && S.eps[ROUND.only];
+  setBar(w, only ? h('button', { class: 'btn', onclick: () => go('nvol', only.vol) }, '本にもどる') : h('button', { class: 'btn', onclick: () => go('home') }, 'ホーム'),
+    h('button', { class: 'btn primary', onclick: () => startRound(ROUND.mode, { only: ROUND.only }) }, 'もう1ラウンド'));
 }
 
 // ================= 読む =================
 function viewReader(epId) {
   if (SEC() === 'book') return viewBookReader(epId);
+  if (SEC() === 'novel') { const v = S.settings.nlast && volChapters(S.settings.nlast).length ? S.settings.nlast : (novelVols()[0] || {}).vol; return v ? viewNovelVol(v) : go('home'); }
   const eps = secEpIds(); epId = eps.includes(epId) ? epId : (eps.includes(S.settings.readerEp) ? S.settings.readerEp : eps[0]);
   S.settings.readerEp = epId; saveSettings();
   const ep = S.eps[epId];
@@ -2037,7 +2202,7 @@ function logAnswer(kind, ok, line) {
 function logPlay(l) {
   if (!l || !l.ep) return;
   const d = activity(), s = Math.max(0, durOf(l));
-  if (isBook(l)) d.bk += s; else d.an += s;
+  if (isBook(l)) d.bk += s; else if (!isNovel(l)) d.an += s;
   d.plays++; d.eps[l.ep] = (d.eps[l.ep] || 0) + 1;
 }
 const logCount = key => { dayRec()[key]++; saveDaily(); };
@@ -2070,8 +2235,9 @@ function wrapData(year) {
   const bestDay = daysOn.reduce((a, k) => (!a || day[k] > day[a] ? k : a), null);
   const kT = Object.values(kinds).reduce((a, v) => ({ ok: a.ok + v.ok, n: a.n + v.ok + v.mid + v.bad }), { ok: 0, n: 0 });
   const epList = Object.entries(eps).map(([id, n]) => ({ id, n, e: S.eps[id] })).sort((a, b) => b.n - a.n);
-  const isBookId = x => x.e ? x.e.type === 'book' : /^[A-Z]+_\d+$/.test(x.id); // 削除した章も ID の形で判断
-  const animeEps = epList.filter(x => !isBookId(x)), bookEps = epList.filter(isBookId);
+  const isNovelId = x => x.e ? x.e.type === 'novel' : /^NV[A-Z]+_\d+$/.test(x.id);
+  const isBookId = x => x.e ? x.e.type === 'book' : /^[A-Z]+_\d+$/.test(x.id) && !isNovelId(x); // 削除した章も ID の形で判断
+  const animeEps = epList.filter(x => !isBookId(x) && !isNovelId(x)), bookEps = epList.filter(isBookId);
   const books = {};
   for (const x of bookEps) { const b = (x.e && x.e.book) || x.id.split('_')[0]; (books[b] = books[b] || { name: b, n: 0, ch: new Set() }).n += x.n; books[b].ch.add(x.id); }
   const top = (o, n) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, n);
@@ -2329,38 +2495,46 @@ function wrapBanner() {
 
 // ================= Anki =================
 function lineById(id) { return S.lines.find(l => l.id === id); }
+// Anki に送るもの：文（キー＝文の id）か、文の中の言葉（キー＝'w:文の id:言葉'）
+function ankiItem(key) {
+  if (!key.startsWith('w:')) { const l = lineById(key); return l && { key, l, base: null }; }
+  const rest = key.slice(2), k = rest.indexOf(':'), l = lineById(rest.slice(0, k));
+  return l && { key, l, base: rest.slice(k + 1) };
+}
 function viewAnkiBox() {
   const root = app(); root.innerHTML = '';
   root.append(topbar('Anki カード', { back: true }));
   const w = h('div', { class: 'wrap has-bar' }); root.append(w);
-  const sec = secLines();
-  const q = sec.filter(l => S.ankiQ.has(l.id));
+  const sec = secLines(), ids = new Set(secEpIds()), kind = SEC(), isB = kind === 'book', isN = kind === 'novel';
+  const q = [...S.ankiQ].map(ankiItem).filter(x => x && ids.has(x.l.ep));
+  const nW = q.filter(x => x.base).length;
   const failed = sec.filter(l => S.prog[l.id] && S.prog[l.id].fail > 0 && !S.ankiQ.has(l.id) && !S.ankiDone.has(l.id));
   const opt = ankiOpt();
-  const tog =(key, a, b) => { const box = h('div', { class: 'chips' }); const draw = () => { box.innerHTML = ''; for (const [v, t] of [a, b]) box.append(h('button', { class: 'chip' + (opt[key] === v ? ' on' : ''), onclick: () => { opt[key] = v; saveSettings(); draw(); } }, t)); }; draw(); return box; };
+  const tog = (key, a, b) => { const box = h('div', { class: 'chips' }); const draw = () => { box.innerHTML = ''; for (const [v, t] of [a, b]) box.append(h('button', { class: 'chip' + (opt[key] === v ? ' on' : ''), onclick: () => { opt[key] = v; saveSettings(); draw(); } }, t)); }; draw(); return box; };
   w.append(h('div', { class: 'card' },
-    h('div', { style: 'font-size:28px;font-weight:800' }, `${q.length} 文`),
-    h('div', { class: 'small muted' }, 'Anki に送るために選んだ文。文の横の ＋ で追加・取り消しができます。'),
+    h('div', { style: 'font-size:28px;font-weight:800' }, `${q.length} 枚`),
+    h('div', { class: 'small muted' }, `文 ${q.length - nW}・言葉 ${nW}。文の横の ＋ や、辞書の「文をカードに」「言葉をカードに」で追加・取り消しができます。`),
     failed.length ? h('button', { class: 'btn sm', style: 'margin-top:10px', html: ICON.plus + `<span>まちがえた文をまとめて追加（${failed.length}）</span>`, onclick: () => { failed.forEach(l => S.ankiQ.add(l.id)); saveAnki(); go('ankibox'); } }) : null,
     S.settings.ankiLive && q.length ? h('button', { class: 'btn sm primary', style: 'margin-top:10px;margin-left:6px', html: ICON.check + `<span>AnkiDroid に直接送る（${q.length}）</span>`, onclick: async e => {
       const b = e.currentTarget; b.disabled = true; let ok = 0;
-      try { for (const l of q) { b.innerHTML = `<span class="spinner"></span> ${ok + 1} / ${q.length}`; await ankiSendLive(l); ok++; } toast(`${ok} 枚を AnkiDroid に追加しました`); }
+      try { for (const x of q) { b.innerHTML = `<span class="spinner"></span> ${ok + 1} / ${q.length}`; await ankiSendLive(x.l, x.base); ok++; } toast(`${ok} 枚を AnkiDroid に追加しました`); }
       catch (err) { toast(`${ok} 枚送信。エラー：${err.message}`, 6000); }
       go('ankibox');
     } }) : null));
-  const isB = SEC() === 'book';
   w.append(h('div', { class: 'card' },
     h('h2', {}, 'カードの形'),
-    h('div', { class: 'switch' }, h('span', {}, '表（おもて）'), tog('text', [false, isB ? '音声だけ' : '動画だけ'], [true, isB ? '音声＋文' : '動画＋文'])),
-    isB ? null : h('div', { class: 'switch' }, h('span', {}, '動画の入れ方'), tog('fmt', ['video', 'AnkiDroid（カードの中で再生）'], ['sound', 'PC版 Anki（別ウィンドウ）'])),
-    h('p', { class: 'small muted', style: 'margin:8px 0 0' }, '裏（うら）：文・翻訳・単語・文法・出典。同じ文をもう一度書き出しても、Anki では重複しません（上書き）。')));
+    isN ? h('p', { class: 'small', style: 'margin:4px 0' }, '表（おもて）：文。言葉のカードは、その言葉が太字になります。')
+      : h('div', { class: 'switch' }, h('span', {}, '表（おもて）'), tog('text', [false, isB ? '音声だけ' : '動画だけ'], [true, isB ? '音声＋文' : '動画＋文'])),
+    isB || isN ? null : h('div', { class: 'switch' }, h('span', {}, '動画の入れ方'), tog('fmt', ['video', 'AnkiDroid（カードの中で再生）'], ['sound', 'PC版 Anki（別ウィンドウ）'])),
+    h('p', { class: 'small muted', style: 'margin:8px 0 0' }, `裏（うら）：文・翻訳・単語・文法・出典。言葉のカードは、その言葉の意味だけ。デッキ：${ankiDeck(kind)}。同じものをもう一度書き出しても、Anki では重複しません（上書き）。`)));
   const list = h('div', { class: 'card', style: 'padding:4px 12px' });
-  if (!q.length) list.append(h('div', { class: 'empty muted' }, 'まだ文を選んでいません。練習の結果や「読む」画面の ＋ で追加してください。'));
-  for (const l of q) {
-    const r = h('div', { class: 'ln bk' },
-      h('button', { class: 'iconbtn play', 'aria-label': '再生', html: ICON.play, onclick: () => { const a = h('div'); r.after(a); a.append(playerEl(l)); } }),
-      h('div', { style: 'flex:1;min-width:0' }, h('div', { class: 'spk' }, `${epLabel(l.ep)}・${fmtTime(l.st)}`), sentenceEl(l, { tap: false })),
-      h('button', { class: 'iconbtn', 'aria-label': '取り消す', html: ICON.x, onclick: () => { S.ankiQ.delete(l.id); saveAnki(); r.remove(); } }));
+  if (!q.length) list.append(h('div', { class: 'empty muted' }, isN ? 'まだ何も選んでいません。本文の言葉をタップして、辞書の「言葉をカードに」「文をカードに」で追加してください。' : 'まだ文を選んでいません。練習の結果や「読む」画面の ＋ で追加してください。'));
+  for (const x of q) {
+    const l = x.l, i = x.base ? l.tk.findIndex(t => t.b === x.base) : -1;
+    const pb = isNovel(l) ? null : h('button', { class: 'iconbtn play', 'aria-label': '再生', html: ICON.play, onclick: () => { const a = h('div'); r.after(a); a.append(playerEl(l)); } });
+    const r = h('div', { class: 'ln bk' }, pb,
+      h('div', { style: 'flex:1;min-width:0' }, h('div', { class: 'spk' }, x.base ? h('span', { class: 'wtag' }, '言葉：' + x.base) : null, srcLabel(l)), sentenceEl(l, { tap: false, hl: i >= 0 ? [i, i] : undefined })),
+      h('button', { class: 'iconbtn', 'aria-label': '取り消す', html: ICON.x, onclick: () => { S.ankiQ.delete(x.key); saveAnki(); r.remove(); } }));
     list.append(r);
   }
   w.append(list);
@@ -2371,22 +2545,22 @@ function viewAnkiBox() {
     goBtn.disabled = true; status.innerHTML = '<span class="spinner"></span> カードを作成中…';
     try {
       const items = [];
-      for (const l of q) {
-        const clip = await dbGet('clips', l.id);
-        const name = ankiClipName(l);
-        items.push({ guid: 'frierenjp_' + l.id, tags: ankiTags(l), media: clip ? { [name]: clip } : {}, fields: ankiFields(l, opt, clip ? name : '') });
+      for (const x of q) {
+        const clip = hasAudio(x.l) ? await dbGet('clips', x.l.id) : null;
+        const name = ankiClipName(x.l);
+        items.push({ guid: 'frierenjp_' + x.key, tags: ankiTags(x.l, x.base), media: clip ? { [name]: clip } : {}, fields: ankiFields(x.l, opt, clip ? name : '', x.base) });
       }
-      const blob = await AnkiExport.buildApkg(items, ankiDeck(isB));
+      const blob = await AnkiExport.buildApkg(items, ankiDeck(kind));
       const fname = `mimikara_${today()}_${items.length}.apkg`;
       const shared = !!((navigator.userAgentData ? navigator.userAgentData.mobile : matchMedia('(pointer: coarse)').matches) && navigator.canShare && navigator.canShare({ files: [new File([blob], fname)] }));
       await saveFile(blob, fname);
-      q.forEach(l => { S.ankiDone.add(l.id); S.ankiQ.delete(l.id); }); saveAnki();
+      q.forEach(x => { S.ankiDone.add(x.key); S.ankiQ.delete(x.key); }); saveAnki();
       toast(`${items.length} 枚のカードを作りました`);
       status.textContent = shared ? 'AnkiDroid を選んで開いてください。' : 'ダウンロードした .apkg を開くと AnkiDroid に入ります。';
       setTimeout(() => go('ankibox'), 2500);
     } catch (e) { console.error(e); status.textContent = 'エラー：' + e.message; goBtn.disabled = false; }
   };
-  setBar(w, h('button', { class: 'btn', disabled: !q.length, onclick: () => { q.forEach(l => S.ankiQ.delete(l.id)); saveAnki(); go('ankibox'); } }, '全部取り消す'), goBtn);
+  setBar(w, h('button', { class: 'btn', disabled: !q.length, onclick: () => { q.forEach(x => S.ankiQ.delete(x.key)); saveAnki(); go('ankibox'); } }, '全部取り消す'), goBtn);
 }
 
 // ================= 画面を消しても聞ける（ロック画面・通知の操作） =================
@@ -2874,7 +3048,7 @@ function searchResults(q) {
     out.push(h('div', { class: 'section-title' }, `文（${lines.length}）`));
     const box = h('div', { class: 'card' });
     const more = n => { box.replaceChildren(...lines.slice(0, n).map(l => { const [st, cls] = lineStatus(l); const i = l.tk.findIndex(t => t.b === q || t.s === q);
-      return exRow(l, i >= 0 ? [i, i] : null, h('div', { class: 'small muted' }, `${epLabel(l.ep)}・${fmtTime(l.st)}　`, h('span', { class: 'tag ' + cls }, st))); }));
+      return exRow(l, i >= 0 ? [i, i] : null, h('div', { class: 'small muted' }, `${srcLabel(l)}　`, h('span', { class: 'tag ' + cls }, st))); }));
       if (lines.length > n) box.append(h('button', { class: 'btn sm ghost', onclick: () => more(n + 20) }, `もっと見る（${lines.length - n}）`)); };
     more(15); out.push(box);
   }
@@ -2889,7 +3063,424 @@ function searchResults(q) {
   return out;
 }
 
-const VIEWS = { search: viewSearch, wrapped: viewWrapped, listen: viewListen, wordquiz: viewWordQuiz, wordsum: viewWordSummary, stats: viewStats, ankibox: viewAnkiBox, passage: viewPassage, home: viewHome, settings: viewSettings, reader: viewReader, vocab: viewVocab, summary: viewSummary, glist: viewGrammarList };
+// ================= ラノベ =================
+// 巻（vol）＝ 1つの .zip。章（ep）ごとに paras：[最初の文, 最後の文] | ['img', 挿絵] | ['br'（場面の区切り）] | ['h', 場面の番号]
+const NOVEL_MODES = [
+  ['mezcla', 'ミックス練習', '読んだ章から、いろいろな問題をランダムに', ICON.shuffle, 1],
+  ['tsugi', '次の文', '話の流れ：このあとに続く文は？', ICON.book, 2],
+  ['junban', '話の順番', '章の中の文を、出てきた順に', ICON.sort, 4],
+  ['imi', '言葉の意味', '文の中の言葉の意味は？', ICON.cards, 5],
+  ['hueco', '穴埋め', 'ぬけている言葉は？', ICON.blank, 3],
+  ['ordenar', '並べ替え', 'ブロックを正しい順に', ICON.sort, 7],
+  ['gramatica', '文法', 'この表現の意味は？', ICON.gram, 6],
+  ['kanji', '漢字', '読み方と書き方', ICON.kanji, 8],
+];
+const NPAGE = 420;   // 1ページの文字数のめやす（画面の大きさに関係なく、いつも同じページ番号になるように）
+const NFS = { s: 17, m: 19, l: 22, xl: 26 };
+const npos = () => S.settings.npos || (S.settings.npos = {});     // 巻 → { ep, pa }：最後に開いていたページ（の最初の段落）
+const nread = () => S.settings.nread || (S.settings.nread = {});  // 章 → どこまで読んだか（段落の番号）
+const volChapters = vid => secEpIds('novel').filter(id => S.eps[id].vol === vid).sort((a, b) => (S.eps[a].chn || 0) - (S.eps[b].chn || 0));
+function novelVols() {
+  const m = new Map();
+  for (const id of secEpIds('novel')) { const e = S.eps[id]; if (!m.has(e.vol)) m.set(e.vol, e); }
+  return [...m.values()].sort((a, b) => (a.series || a.book).localeCompare(b.series || b.book, 'ja') || (a.vn || 0) - (b.vn || 0) || a.book.localeCompare(b.book, 'ja'));
+}
+const paraLen = (ep, p) => p[0] === 'img' ? NPAGE : p[0] === 'br' ? 20 : p[0] === 'h' ? 40 : ep.lines.slice(p[0], p[1] + 1).reduce((n, l) => n + l.t.length, 0);
+function novelPages(ep) {
+  if (ep._pages) return ep._pages;
+  const P = ep.paras || [], pages = []; let a = 0, n = 0;
+  const cut = k => { if (k >= a) pages.push([a, k]); a = k + 1; n = 0; };
+  P.forEach((p, k) => {
+    if (p[0] === 'img') { cut(k - 1); pages.push([k, k]); a = k + 1; return; }   // 挿絵は1ページに1枚
+    if (p[0] === 'h' && n > 150) cut(k - 1);                                      // 場面の番号は新しいページから
+    n += paraLen(ep, p);
+    if (n >= NPAGE) cut(k);
+  });
+  if (a < P.length) { if (pages.length && P.slice(a).every(p => p[0] === 'br')) pages[pages.length - 1][1] = P.length - 1; else pages.push([a, P.length - 1]); }
+  return (ep._pages = pages.length ? pages : [[0, Math.max(0, P.length - 1)]]);
+}
+const pageOf = (ep, pa) => Math.max(0, novelPages(ep).findIndex(([a, b]) => pa >= a && pa <= b));
+const chapterFrac = id => { const e = S.eps[id], r = nread()[id]; return r == null || !e.paras ? 0 : Math.min(1, (r + 1) / e.paras.length); };
+function volFrac(vid) { let tot = 0, done = 0; for (const id of volChapters(vid)) { const c = S.eps[id].chars || 1; tot += c; done += c * chapterFrac(id); } return tot ? done / tot : 0; }
+const IMG_URL = new Map();
+async function novelImg(vid, name, keep) {   // keep：表紙など、何回も使うもの（URL を消さない）
+  const k = vid + '#img/' + name;
+  if (keep && IMG_URL.has(k)) return IMG_URL.get(k);
+  const b = await dbGet('clips', k).catch(() => null); if (!b) return null;
+  const u = URL.createObjectURL(b); if (keep) IMG_URL.set(k, u); return u;
+}
+function coverEl(e, cls) {   // 表紙（なければ、タイトルの色つきカード）
+  const th = h('div', { class: cls + ' bookcover' }, h('span', { class: 'bk' }, e.series || ''), h('b', {}, e.book));
+  if (e.cover) novelImg(e.vol, e.cover, true).then(u => { if (u) { th.classList.remove('bookcover'); th.innerHTML = ''; th.style.backgroundImage = `url(${u})`; } });
+  return th;
+}
+function novelHomeShelf(w) {
+  const vols = novelVols(), last = S.settings.nlast && volChapters(S.settings.nlast).length ? S.settings.nlast : null;
+  if (last) {
+    const p = npos()[last], e = S.eps[p && S.eps[p.ep] ? p.ep : volChapters(last)[0]], pg = p ? pageOf(e, p.pa) : 0;
+    w.append(h('div', { class: 'card ncont', onclick: () => go('nread', { ep: e.ep }) }, coverEl(e, 'ncv'),
+      h('div', { class: 'ncm' }, h('div', { class: 'small', style: 'color:var(--accent);font-weight:700' }, '続きを読む'), h('b', {}, e.book),
+        h('div', { class: 'small muted' }, `${e.title}・` + (ntate() ? `${Math.round(100 * ((p ? p.pa : 0) + 1) / (e.paras.length || 1))}%` : `${pg + 1} / ${novelPages(e).length} ページ`)), h('div', { class: 'bar' }, h('i', { style: `width:${100 * volFrac(last)}%` }))),
+      h('span', { class: 'ncgo', html: ICON.book })));
+  }
+  w.append(h('div', { class: 'section-title' }, '本棚'));
+  const shelf = h('div', { class: 'shelf' }); w.append(shelf);
+  for (const e of vols) {
+    const f = volFrac(e.vol);
+    shelf.append(h('button', { class: 'epc nv on', onclick: () => go('nvol', e.vol) }, coverEl(e, 'th'),
+      h('div', { class: 'meta' }, h('b', {}, e.book), h('span', {}, `${volChapters(e.vol).length} 章・${Math.round(100 * f)}%`), h('div', { class: 'bar' }, h('i', { style: `width:${100 * f}%` })))));
+  }
+  shelf.append(importButton('novel', h('button', { class: 'epc nv add', 'aria-label': '巻を読み込む' }, h('div', { class: 'th' }, '＋'), h('div', { class: 'meta' }, h('b', {}, '巻を追加'), h('span', {}, '.zip を読み込む')))));
+}
+function togglePractice(id) {
+  const ids = secEpIds('novel');
+  let sel = S.settings.eps.filter(x => ids.includes(x)); if (!sel.length) sel = selEps().slice();
+  sel = sel.includes(id) ? sel.filter(x => x !== id) : [...sel, id];
+  S.settings.eps = [...S.settings.eps.filter(x => !ids.includes(x)), ...sel]; saveSettings();
+}
+function viewNovelVol(vid) {
+  const chs = volChapters(vid); if (!chs.length) return go('home');
+  if (SEC() !== 'novel') { S.settings.section = 'novel'; saveSettings(); }
+  const e0 = S.eps[chs[0]], pos = npos()[vid], contEp = pos && S.eps[pos.ep] ? pos.ep : chs[0];
+  const root = app(); root.innerHTML = '';
+  root.append(topbar('本', { back: () => go('home') }));
+  const w = h('div', { class: 'wrap' }); root.append(w);
+  const tot = chs.reduce((n, id) => n + S.eps[id].lines.length, 0), chars = chs.reduce((n, id) => n + (S.eps[id].chars || 0), 0), frac = volFrac(vid);
+  w.append(h('div', { class: 'card nvhead' }, coverEl(e0, 'nvc'),
+    h('div', { class: 'nvm' }, e0.series ? h('div', { class: 'small muted' }, e0.series + (e0.vn ? `・${e0.vn}巻` : '')) : null, h('h2', {}, e0.book), e0.author ? h('div', { class: 'small muted' }, e0.author) : null,
+      h('div', { class: 'small', style: 'margin-top:6px' }, `${chs.length} 章・${tot} 文・約${Math.round(chars / 1000)}千字`),
+      h('div', { class: 'bar' }, h('i', { style: `width:${100 * frac}%` })), h('div', { class: 'small muted' }, `${Math.round(100 * frac)}% 読んだ`),
+      h('button', { class: 'btn primary', style: 'margin-top:10px', html: ICON.book + `<span>${pos ? '続きを読む' : '読み始める'}</span>`, onclick: () => go('nread', { ep: contEp }) }))));
+  w.append(h('div', { class: 'section-title' }, '章'));
+  const list = h('div', { class: 'card', style: 'padding:4px 12px' }); w.append(list);
+  const drawList = () => {
+    list.innerHTML = '';
+    const inPool = new Set(selEps());
+    for (const id of chs) {
+      const e = S.eps[id], f = chapterFrac(id), n = novelPages(e).length;
+      list.append(h('div', { class: 'nch' },
+        h('div', { class: 'nchm', onclick: () => go('nread', { ep: id }) }, h('b', {}, e.title),
+          h('div', { class: 'small muted' }, `${e.lines.length} 文` + (ntate() ? `・約${Math.max(1, Math.round((e.chars || 0) / 1000))}千字` : `・${n} ページ`) + `${f >= 1 ? '・読了 ✓' : f > 0 ? `・${Math.round(100 * f)}%` : ''}`), h('div', { class: 'bar' }, h('i', { style: `width:${100 * f}%` }))),
+        h('div', { class: 'nchb' },
+          h('button', { class: 'chip' + (inPool.has(id) ? ' on' : ''), onclick: () => { togglePractice(id); drawList(); } }, inPool.has(id) ? '✓ 練習' : '練習'),
+          h('button', { class: 'btn sm', onclick: () => startRound('mezcla', { only: id }) }, 'テスト'))));
+    }
+  };
+  drawList();
+  w.append(h('p', { class: 'small muted', style: 'margin:8px 4px 24px' }, '「練習」に ✓ のある章が、ホームの練習に出ます（何も選んでいないときは、読み始めた章）。「テスト」は、その章だけの問題です（話の流れ・言葉・文法）。'));
+}
+function sentenceSheet(l) { sheet(resultBlock(l)); }
+// 縦書き（紙の本のように：上から下へ、右の行から左の行へ。ページも右から左へめくる）。はじめはオン
+const ntate = () => S.settings.ntate !== false;
+// 縦中横：縦書きの中の 2けたまでの数字や「!?」を、横にしてひとマスに入れる
+const TCY_RX = /(?<![0-9])[0-9]{1,2}(?![0-9])|[!?！？]{2}/g;
+function tcy(el) {
+  // 「!」「?」が別々の言葉になっているとき（!? など）は、ひとつにまとめる
+  for (const a of [...el.children]) {
+    const b = a.nextSibling, one = x => x && x.nodeType === 1 && /^[!?！？]$/.test(x.textContent);
+    if (one(a) && one(b) && a.parentNode === el) { const s = h('span', { class: 'tcy' }, a.textContent + b.textContent); a.replaceWith(s); b.remove(); }
+  }
+  const tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), list = [];
+  while (tw.nextNode()) { const n = tw.currentNode; TCY_RX.lastIndex = 0; if (TCY_RX.test(n.data) && !n.parentNode.closest('rt')) list.push(n); }
+  for (const n of list) {
+    const s = n.data, frag = document.createDocumentFragment(); let last = 0;
+    s.replace(TCY_RX, (m, off) => { if (off > last) frag.append(s.slice(last, off)); frag.append(h('span', { class: 'tcy' }, m)); last = off + m.length; return m; });
+    if (last < s.length) frag.append(s.slice(last));
+    n.replaceWith(frag);
+  }
+  return el;
+}
+function viewNovelRead(arg = {}) {
+  const ep = S.eps[arg.ep]; if (!ep || ep.type !== 'novel') return go('home');
+  if (SEC() !== 'novel') S.settings.section = 'novel';
+  const vid = ep.vol, chs = volChapters(vid), ci = chs.indexOf(ep.ep), P = ep.paras || [], pos = npos()[vid], tate = ntate();
+  const mark = arg.line != null ? ep.lines[arg.line] : null;
+  const root = app(); root.innerHTML = '';
+  root.append(topbar(esc(ep.title), { back: () => go('nvol', vid), right: h('button', { class: 'iconbtn', 'aria-label': '表示の設定', html: '<b style="font-size:16px;font-family:system-ui">Aa</b>', onclick: () => readerOpts() }) }));
+  const w = h('div', { class: 'wrap has-bar nreader' + (tate ? ' tate' : '') }); root.append(w);
+  const setFs = () => w.style.setProperty('--nfs', (NFS[S.settings.nfs] || NFS.m) + 'px');
+  setFs();
+  const prog = h('div', { class: 'nprog' }, h('i')), body = h('div', { class: 'npage' + (tate ? ' tate' : ''), lang: 'ja' });
+  w.append(prog, body);
+  const urls = []; CLEANUP.push(() => urls.forEach(u => URL.revokeObjectURL(u)));
+  // 下のボタン：横書きは ← 前・→ 次。縦書きは紙の本と同じで ← 次・→ 前
+  const pnum = h('button', { class: 'btn npn', 'aria-label': 'ページへ移動', onclick: () => jumpSheet() });
+  const bL = h('button', { class: 'btn', style: 'flex:0 0 64px', 'aria-label': tate ? '次のページ' : '前のページ', html: ICON.back });
+  const bR = h('button', { class: 'btn', style: 'flex:0 0 64px', 'aria-label': tate ? '前のページ' : '次のページ', html: `<span style="display:inline-flex;transform:scaleX(-1)">${ICON.back}</span>` });
+  setBar(w, bL, pnum, bR);
+  const [bPrev, bNext] = tate ? [bR, bL] : [bL, bR];
+
+  // ページの中身：[種類, 段落, 最初の文, 最後の文, 続き？]。種類は t（章の題）・p・img・br・h・end
+  const paraEl = (k, i0, i1, cont) => {
+    const el = h('p', { class: 'np' + (ep.lines[i0].dq && !cont ? ' dq' : '') + (cont ? ' cont' : '') });
+    for (let i = i0; i <= i1; i++) el.append(sentEl(i));
+    return el;
+  };
+  const sentEl = i => { const se = sentenceEl(ep.lines[i], { tag: 'span' }); se.dataset.i = i; if (mark === ep.lines[i]) se.classList.add('nmark'); return tate ? tcy(se) : se; };
+  function itemEl(it) {
+    const [kind, k] = it;
+    if (kind === 't') return h('div', { class: 'nchtitle' }, ep.title);
+    if (kind === 'br') return h('div', { class: 'nbr' });
+    if (kind === 'h') return h('div', { class: 'nh' }, P[k][1]);
+    if (kind === 'p') return paraEl(k, it[2], it[3], it[4]);
+    if (kind === 'end') return h('div', { class: 'nendw' }, endCard());
+    const im = h('img', { class: 'nimg', alt: '挿絵' }), box = h('div', { class: 'nimgw' }, im);
+    novelImg(vid, P[k][1]).then(u => { if (u) { urls.push(u); im.src = u; } else box.remove(); });
+    return box;
+  }
+  // 横書き：いつも同じページ番号（文字数で切る）
+  function hPages() {
+    return novelPages(ep).map(([a, b], n) => {
+      const its = n === 0 ? [['t']] : [];
+      for (let k = a; k <= b; k++) { const p = P[k]; its.push(typeof p[0] === 'number' ? ['p', k, p[0], p[1], false] : [p[0], k]); }
+      return its;
+    });
+  }
+  // 縦書き：画面に入るだけ入れて、あふれたら次のページ（段落の途中でも、文の切れ目で）
+  let W = 0, H = 0;
+  function measure() {
+    const bar = document.querySelector('.actionbar'), top = body.getBoundingClientRect().top + scrollY;
+    W = body.clientWidth; H = Math.max(240, Math.floor((bar ? bar.getBoundingClientRect().top : innerHeight) - top - 10));
+    body.style.height = H + 'px';
+  }
+  function vPages() {
+    const key = [5, W, H, S.settings.nfs, !!S.settings.furi].join();   // 最初の数：ページ割りのやり方を変えたら上げる
+    if (ep._tp && ep._tp.key === key) return ep._tp.pages;
+    const box = h('div', { class: 'npage tate', lang: 'ja', 'aria-hidden': 'true', style: `position:absolute;visibility:hidden;pointer-events:none;left:0;top:0;width:${W - 3}px;height:${H}px;overflow:hidden` });
+    w.append(box);
+    // 本の順に並べる。章の題は、最初の挿絵のあと（本と同じ）
+    const seq = []; let titled = false;
+    P.forEach((p, k) => {
+      if (p[0] === 'img') { seq.push(['img', k]); return; }
+      if (!titled) { seq.push(['t']); titled = true; }
+      seq.push(typeof p[0] === 'number' ? ['p', k, p[0], p[1], false] : [p[0], k]);
+    });
+    if (!titled) seq.unshift(['t']);
+    // 左にはみ出していなければ、ページに入っている（縦書きは右から左へ進む）
+    const inside = (el, x0) => { for (const r of el.getClientRects()) if (r.width && r.left < x0) return false; return true; };
+    // 1ページの行数と、物ごとの行数のめやす（作る文の数を少なくするため）
+    const fs = NFS[S.settings.nfs] || NFS.m, cols = Math.max(1, Math.floor(W / (fs * 1.8))), perCol = Math.max(1, Math.floor(H / fs));
+    const colsOf = it => it[0] === 'p' ? Math.ceil((ep.lines.slice(it[2], it[3] + 1).reduce((n, l) => n + l.t.length, 0) + 1) / perCol) : it[0] === 't' ? 2 : 1;
+    const pages = []; let q = 0;
+    while (q < seq.length) {
+      if (seq[q][0] === 'img') { pages.push([seq[q++]]); continue; }
+      if (seq[q][0] === 'br') { q++; continue; }   // ページの頭の空行は入れない
+      box.innerHTML = '';
+      const cur = []; let r = q, used = 0;
+      for (;;) {   // ページに入りそうな分だけ並べて、まとめて測る
+        const els = [];
+        for (let n = 0; r + n < seq.length && seq[r + n][0] !== 'img' && (!n || used < cols + 2); n++) { const el = itemEl(seq[r + n]); box.append(el); els.push(el); used += colsOf(seq[r + n]); }
+        if (!els.length) break;
+        const x0 = box.getBoundingClientRect().left - 1; let m = 0;
+        while (m < els.length && inside(els[m], x0)) cur.push(seq[r + m++]);
+        r += m;
+        if (m === els.length) continue;
+        const it = seq[r];   // これが入らない
+        if (it[0] === 'p') {   // 段落の途中まで（文の切れ目で）入れて、残りは次のページ
+          const ses = [...els[m].children]; let j = 0;
+          const xs = x0 + 0.4 * fs - 1;   // 文字の箱は行の幅より細いので、行の左の余白の分だけ内側で比べる
+          while (j < ses.length && inside(ses[j], xs)) j++;
+          if (!j && !cur.length) j = 1;   // 1文がページより長い：そのまま（横にスクロール）
+          if (j) { cur.push(['p', it[1], it[2], it[2] + j - 1, it[4]]); if (it[2] + j <= it[3]) seq[r] = ['p', it[1], it[2] + j, it[3], true]; else r++; }
+        } else if (!cur.length) { cur.push(it); r++; }
+        break;
+      }
+      if (cur.length > 1 && cur[cur.length - 1][0] === 'h') { cur.pop(); r--; }   // 場面の番号は、そのあとの文といっしょに次のページへ
+      if (cur.length) pages.push(cur);
+      q = r;
+    }
+    box.remove();
+    pages.push([['end']]);
+    ep._tp = { key, pages };
+    dbPut('kv', ep._tp, 'tp:' + ep.ep).catch(() => {});   // 次に開くときは測らなくていいように
+    return pages;
+  }
+  // ページの最初の場所 [段落, 文]（文がなければ -1）
+  const startOf = pg => { const it = pg.find(x => x[0] !== 't' && x[0] !== 'end'); return it ? [it[1], it[0] === 'p' ? it[2] : -1] : [-1, -1]; };
+  const lastPara = pg => pg.reduce((m, it) => it[1] != null && it[0] !== 'end' ? Math.max(m, it[1]) : m, -1);
+  const cmp = (a, b) => a[0] - b[0] || a[1] - b[1];
+  const placeOf = (pa, i) => [pa, i != null ? i : P[pa] && typeof P[pa][0] === 'number' ? P[pa][0] : -1];
+  const findPage = at => { let r = 0; pages.forEach((pg, n) => { if (pg[0][0] !== 'end' && cmp(startOf(pg), [-1, -1]) > 0 && cmp(startOf(pg), at) <= 0) r = n; }); return r; };
+
+  let pages = [], pg = 0;
+  function layout(at) {   // at：この場所をふくむページを開く
+    if (tate) { measure(); pages = vPages(); } else pages = hPages();
+    pg = at ? findPage(at) : 0;
+  }
+  const save = () => {   // 開いているページを覚える（明日ここから）
+    const cur = pages[pg][0][0] === 'end' && pg > 0 ? pages[pg - 1] : pages[pg], [pa, i] = startOf(cur);
+    npos()[vid] = { ep: ep.ep, pa: Math.max(0, pa), i: i >= 0 ? i : undefined }; S.settings.nlast = vid;
+    const r = nread(), b = pages[pg][0][0] === 'end' ? P.length - 1 : lastPara(pages[pg]); if (r[ep.ep] == null || r[ep.ep] < b) r[ep.ep] = b;
+    saveSettings(); activity();
+  };
+  const draw = () => {
+    body.innerHTML = '';
+    const isLast = pg === pages.length - 1;
+    for (const it of pages[pg]) body.append(itemEl(it));
+    if (!tate && isLast) body.append(endCard());
+    if (tate) body.scrollLeft = 0;
+    pnum.innerHTML = `<b>${pg + 1}</b>&nbsp;/ ${pages.length}`;
+    bPrev.disabled = pg === 0 && ci <= 0; bNext.disabled = isLast && ci >= chs.length - 1;
+    prog.firstChild.style.width = `${100 * (pg + 1) / pages.length}%`;
+    save(); window.scrollTo(0, 0);
+  };
+  const turn = d => {
+    if (pg + d >= 0 && pg + d < pages.length) { pg += d; draw(); return; }
+    if (d > 0 && ci + 1 < chs.length) go('nread', { ep: chs[ci + 1] });
+    else if (d < 0 && ci > 0) go('nread', { ep: chs[ci - 1], page: 'end' });
+  };
+  const relayout = () => { const at = startOf(pages[pg][0][0] === 'end' && pg > 0 ? pages[pg - 1] : pages[pg]); layout(at[0] >= 0 ? at : null); draw(); };
+  bPrev.onclick = () => turn(-1); bNext.onclick = () => turn(1);
+  // スワイプでページをめくる（縦書きは右へ、横書きは左へで次のページ）
+  let sx = 0, sy = 0, st = 0;
+  body.addEventListener('touchstart', e => { const t = e.touches[0]; sx = t.clientX; sy = t.clientY; st = Date.now(); }, { passive: true });
+  body.addEventListener('touchend', e => {
+    const t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy) && Date.now() - st < 800) {
+      if (tate && body.scrollWidth > body.clientWidth + 8) return;   // 長すぎる文のページは、横にスクロールしているところ
+      turn((dx < 0) !== tate ? 1 : -1);
+    }
+  }, { passive: true });
+  const key = e => {
+    if (document.querySelector('.sheet-bg') || (e.target.closest && e.target.closest('input,textarea,select'))) return;
+    if (e.key === 'PageDown' || e.key === (tate ? 'ArrowLeft' : 'ArrowRight')) turn(1);
+    else if (e.key === 'PageUp' || e.key === (tate ? 'ArrowRight' : 'ArrowLeft')) turn(-1);
+  };
+  addEventListener('keydown', key); CLEANUP.push(() => removeEventListener('keydown', key));
+  // 画面の大きさが変わったら（回転など）、同じ所からページを作り直す
+  if (tate) {
+    let rt = 0;
+    const onResize = () => { clearTimeout(rt); rt = setTimeout(() => { const w0 = W, h0 = H; measure(); if (Math.abs(W - w0) > 4 || Math.abs(H - h0) > 40) relayout(); else body.style.height = h0 + 'px'; }, 250); };
+    addEventListener('resize', onResize); CLEANUP.push(() => { removeEventListener('resize', onResize); clearTimeout(rt); });
+  }
+  // 文を長押し：その文の文法・Anki
+  body.addEventListener('contextmenu', e => { const se = e.target.closest('.sentence'); if (!se) return; e.preventDefault(); sentenceSheet(ep.lines[+se.dataset.i]); });
+  function endCard() {
+    const nx = chs[ci + 1];
+    return h('div', { class: 'card nend' }, h('b', {}, '章の終わり'), h('div', { class: 'small muted', style: 'margin:4px 0 10px' }, `「${ep.title}」を読み終えました。この章の問題で、わかったかどうか確かめよう。`),
+      h('div', { class: 'row', style: 'gap:8px;flex-wrap:wrap' },
+        h('button', { class: 'btn primary', html: ICON.target + '<span>この章のテスト</span>', onclick: () => startRound('mezcla', { only: ep.ep }) }),
+        nx ? h('button', { class: 'btn', html: ICON.book + '<span>次の章へ</span>', onclick: () => go('nread', { ep: nx }) }) : h('button', { class: 'btn', onclick: () => go('nvol', vid) }, '本にもどる')));
+  }
+  function readerOpts() {
+    if (S.settings.ntate == null) S.settings.ntate = true;
+    const fs = h('div', { class: 'chips' });
+    const drawFs = () => { fs.innerHTML = ''; for (const [k, t] of [['s', '小'], ['m', '中'], ['l', '大'], ['xl', '特大']]) fs.append(h('button', { class: 'chip' + ((S.settings.nfs || 'm') === k ? ' on' : ''), onclick: () => { S.settings.nfs = k; saveSettings(); setFs(); drawFs(); if (tate) relayout(); } }, t)); };
+    drawFs();
+    const bg = sheet(h('div', {}, h('h2', { style: 'margin:0 0 8px' }, '表示'),
+      setRow(ICON.book, '縦書き', '紙の本のように、上から下・右から左へ読む', toggle('ntate', () => { bg.remove(); go('nread', { ep: ep.ep }); })),
+      setRow(ICON.ruby, 'ふりがな', '漢字の上に読みを出す', toggle('furi', () => tate ? relayout() : draw())),
+      setRow(ICON.eye, '文字の大きさ', null, fs, true),
+      h('p', { class: 'small muted', style: 'margin:12px 0 0' }, '言葉をタップ：辞書・活用・文法・Anki。文を長押し：その文の文法と Anki。' + (tate ? '右へスワイプ（PC は ←）で次のページ、左へスワイプ（→）で前のページ。' : '左右にスワイプ（PC は ← →）でページをめくります。') + '読んだ所は自動で保存されます。')));
+  }
+  function jumpSheet() {
+    const r = h('input', { type: 'range', min: 1, max: pages.length, value: pg + 1, dir: tate ? 'rtl' : 'ltr', style: 'width:100%;margin:10px 0' });
+    const lab = h('b', { style: 'font-size:20px' }, `${pg + 1} / ${pages.length}`);
+    r.oninput = () => { lab.textContent = `${r.value} / ${pages.length}`; };
+    const bg = sheet(h('div', {}, h('h2', { style: 'margin:0 0 8px' }, 'ページへ移動'), lab, r,
+      h('div', { class: 'section-title' }, 'この巻の章'),
+      ...chs.map(id => h('div', { class: 'vrow', onclick: () => { bg.remove(); go('nread', { ep: id }); } },
+        h('div', { class: 'vmain' }, h('div', { class: 'vw', style: 'font-size:15px' }, S.eps[id].title)), id === ep.ep ? h('span', { class: 'cnt' }, '今') : chapterFrac(id) >= 1 ? h('span', { class: 'cnt' }, '✓') : null))));
+    r.onchange = () => { pg = +r.value - 1; bg.remove(); draw(); };
+  }
+  const start = () => {
+    if (!body.isConnected) return;   // もう別の画面
+    layout(null);
+    pg = mark ? findPage([mark.pa, mark.i]) : arg.page === 'end' ? Math.max(0, pages.length - (tate ? 2 : 1)) : pos && pos.ep === ep.ep ? findPage(placeOf(pos.pa, pos.i)) : 0;
+    draw();
+  };
+  if (tate && !ep._tp) dbGet('kv', 'tp:' + ep.ep).then(c => { if (c && c.pages && !ep._tp) ep._tp = c; }, () => {}).then(start); else start();
+}
+
+// ---- ラノベの練習（音声なし・読んだ話の理解）
+Object.assign(EX, {
+  // 話の流れ：この文のすぐあとに続く文は？（まちがいの選択肢は同じ章の近くの文）
+  tsugi(l, w) {
+    const L = S.eps[l.ep].lines, i = l.i, nx = L[i + 1], len = flatLen(nx);
+    const like = x => x !== nx && x !== l && x.t !== nx.t && flatLen(x) >= 4 && Math.abs(flatLen(x) - len) <= Math.max(8, len * 0.6);
+    const near = shuffle(L.filter((x, k) => Math.abs(k - i) > 3 && Math.abs(k - i) < 150 && like(x))).sort((a, b) => (b.dq === nx.dq) - (a.dq === nx.dq));
+    const others = [];
+    for (const x of [...near, ...shuffle(L.filter(like))]) { if (!others.some(o => o.t === x.t)) others.push(x); if (others.length === 3) break; }
+    const opts = shuffle([nx, ...others]);
+    w.append(h('div', { class: 'qtitle' }, 'この文のすぐあとに続くのは？'));
+    const ctx = L.slice(Math.max(0, i - 2), i).filter(x => x.pa >= l.pa - 2);
+    const sc = h('div', { class: 'card' }, ctx.map(x => h('div', { class: 'nctx' }, x.t)), sentenceEl(l));
+    w.append(sc);
+    const box = h('div', { class: 'opts' });
+    const answer = (o, btn) => {
+      if (box.classList.contains('done')) return;
+      const ok = o === nx;
+      box.classList.add('done'); box.querySelectorAll('.opt').forEach((b, k) => { b.disabled = true; if (opts[k] === nx) b.classList.add('right'); });
+      if (btn && !ok) btn.classList.add('wrong');
+      finish(l, 'tsugi', ok);
+      w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : '正解は緑の文です', box));
+      w.append(resultBlock(nx)); nextBar(w);
+    };
+    opts.forEach(o => box.append(h('button', { class: 'opt nopt', onclick: e => answer(o, e.currentTarget) }, o.t)));
+    w.append(box);
+    setBar(w, h('button', { class: 'btn ghost', onclick: () => answer(null) }, 'わからない'));
+  },
+  // 話の順番：同じ章の、はなれた所の文を、出てきた順に
+  junban(l, w) {
+    const L = S.eps[l.ep].lines, gap = Math.max(6, Math.floor(L.length / 10));
+    const picked = [l];
+    for (const x of shuffle(L.filter(x => flatLen(x) >= 10 && flatLen(x) <= 60))) { if (picked.length === 4) break; if (picked.every(p => Math.abs(p.i - x.i) >= gap && p.t !== x.t)) picked.push(x); }
+    if (picked.length < 3) return ELIG.imi(l) ? EX.imi(l, w) : nextItem();
+    const correct = picked.slice().sort((a, b) => a.i - b.i), order = shuffle(picked), chosen = [];
+    w.append(h('div', { class: 'qtitle' }, '話の順番：この章で出てきた順に、文をタップしよう'));
+    const ans = h('div', { class: 'jlist' }), pl = h('div', { class: 'jlist pool' });
+    const checkBtn = h('button', { class: 'btn primary', disabled: true }, 'チェック');
+    const redraw = () => {
+      ans.innerHTML = ''; if (!chosen.length) ans.append(h('span', { class: 'ph' }, 'いちばん先に出てきた文は？'));
+      chosen.forEach((x, k) => ans.append(h('button', { class: 'jitem', onclick: () => { chosen.splice(k, 1); redraw(); } }, h('span', { class: 'jn' }, String(k + 1)), h('span', { class: 'jt' }, x.t))));
+      pl.innerHTML = ''; order.forEach(x => { if (!chosen.includes(x)) pl.append(h('button', { class: 'jitem', onclick: () => { chosen.push(x); redraw(); } }, h('span', { class: 'jt' }, x.t))); });
+      checkBtn.disabled = chosen.length !== picked.length;
+    };
+    checkBtn.onclick = () => {
+      const ok = chosen.every((x, k) => x === correct[k]);
+      finish(l, 'junban', ok);
+      ans.querySelectorAll('button').forEach(b => b.disabled = true); pl.remove();
+      w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : '正しい順番はこちら：', ans));
+      w.append(h('div', { class: 'card' }, correct.map((x, k) => h('div', { class: 'jres' }, h('span', { class: 'jn ' + (chosen[k] === x ? 'ok' : 'bad') }, String(k + 1)),
+        h('div', { style: 'flex:1;min-width:0' }, sentenceEl(x), h('div', { class: 'small muted' }, `章の ${Math.round(100 * x.i / L.length)}% のところ`))))));
+      nextBar(w);
+    };
+    w.append(ans, pl);
+    setBar(w, h('button', { class: 'btn ghost', onclick: () => { chosen.length = 0; redraw(); } }, 'リセット'), checkBtn);
+    redraw();
+  },
+  // 言葉の意味：文の中の言葉の意味（JMdict の英語）
+  imi(l, w) {
+    let cands = imiCands(l); const unk = cands.filter(([t]) => !S.known.has(t.b)); if (unk.length) cands = unk;
+    cands = shuffle(cands).sort((a, b) => (vocabOf(l, a[0]).c ? 1 : 0) - (vocabOf(l, b[0]).c ? 1 : 0));
+    const tw = ROUND && ROUND.target && ROUND.target.word, tf = tw && imiCands(l).find(([t]) => t.b === tw); if (tf) cands = [tf];
+    const [t, ti] = cands[0], v = vocabOf(l, t), ans = v.g[0];
+    const opts = [ans];
+    for (const [, x] of shuffle([...allVocab()].filter(([b, x]) => b !== t.b && x.v.p === v.p && x.v.g && x.v.g.length))) { if (!opts.includes(x.v.g[0])) opts.push(x.v.g[0]); if (opts.length === 4) break; }
+    const order = shuffle(opts);
+    w.append(h('div', { class: 'qtitle' }, `「${t.s}」の意味は？`), h('div', { class: 'small muted', style: 'margin:-6px 2px 8px' }, '意味は JMdict（英語）より'));
+    const sc = h('div', { class: 'card' }, sentenceEl(l, { hl: [ti, ti], tap: false }));
+    w.append(sc);
+    const box = h('div', { class: 'opts' });
+    const answer = (o, btn) => {
+      if (box.classList.contains('done')) return;
+      const ok = o === ans;
+      box.classList.add('done'); box.querySelectorAll('.opt').forEach((b, k) => { b.disabled = true; if (order[k] === ans) b.classList.add('right'); });
+      if (btn && !ok) btn.classList.add('wrong');
+      finish(l, 'imi', ok); logE('word', t.b, ok);
+      w.append(verdict(ok ? 'ok' : 'bad', ok ? '正解！' : `正解は「${ans}」`, sc));
+      w.append(h('div', { class: 'card' }, h('div', { class: 'row', style: 'gap:10px;align-items:baseline' }, h('b', { style: 'font-size:22px' }, t.b), h('span', { class: 'muted' }, v.r)),
+        h('div', { class: 'small', style: 'margin:4px 0' }, v.g.slice(0, 3).join('; ')), v.ja ? h('div', { class: 'small muted' }, v.ja) : null,
+        h('div', { class: 'row', style: 'gap:8px;margin-top:8px;flex-wrap:wrap' }, h('button', { class: 'btn sm', html: ICON.search + '<span>辞書</span>', onclick: () => wordSheet(l, t) }), ankiBtn(l, 'word', t.b))));
+      w.append(resultBlock(l, { hl: [ti, ti] })); nextBar(w);
+    };
+    order.forEach(o => box.append(h('button', { class: 'opt', onclick: e => answer(o, e.currentTarget) }, o)));
+    w.append(box);
+    setBar(w, h('button', { class: 'btn ghost', onclick: () => answer(null) }, 'わからない'));
+  },
+});
+
+const VIEWS = { nvol: viewNovelVol, nread: viewNovelRead, search: viewSearch, wrapped: viewWrapped, listen: viewListen, wordquiz: viewWordQuiz, wordsum: viewWordSummary, stats: viewStats, ankibox: viewAnkiBox, passage: viewPassage, home: viewHome, settings: viewSettings, reader: viewReader, vocab: viewVocab, summary: viewSummary, glist: viewGrammarList };
 
 // ================= 起動 =================
 (async () => {

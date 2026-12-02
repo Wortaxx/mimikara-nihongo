@@ -203,6 +203,9 @@ def tokenize(tagger, dic, text, overrides, vocab, feats):
             vocab[key]["n"] += 1
             if vocab[key]["p"] == "pn": t["p"] = "pn"
         if f.pos2 == "非自立可能": t["nz"] = 1
+        # forms the app can't tell from the next word (for the conjugation breakdown): 走れ, 行こう, 書け(ば)
+        cfm = {"命令形": "imp", "意志推量形": "vol", "仮定形": "cond"}.get(cf)
+        if cfm and p in ("v", "adj", "aux"): t["cf"] = cfm
         toks.append(t)
     return toks
 
@@ -282,6 +285,15 @@ def es_for(line_start, line_end, es_events):
             parts.append((e.start, txt))
     return re.sub(r"\s+", " ", " ".join(t for _, t in parts)).strip()
 
+_COMPILED = None
+def compiled_patterns():
+    """The grammar patterns compiled once (there are more than re's cache of 512, so re.search
+    recompiled every one of them for every sentence)."""
+    global _COMPILED
+    if _COMPILED is None:
+        _COMPILED = [(p, re.compile(p[2][2:] if p[2].startswith("T:") else p[2])) for p in PATTERNS]
+    return _COMPILED
+
 def analyze_text(tagger, dic, text, ov, vocab):
     """Splits into words and detects grammar. Returns (tokens, grammar)."""
     feats = []
@@ -293,14 +305,14 @@ def analyze_text(tagger, dic, text, ov, vocab):
     pos_ = 0
     for f4 in feats:
         cum.append(pos_); pos_ += len(f4[0])
-    for pat in PATTERNS:
+    for pat, rx in compiled_patterns():
         if pat[2].startswith("T:"):
-            m = re.search(pat[2][2:], flat)
+            m = rx.search(flat)
             if not m: continue
             a_ = max(k for k in range(len(cum)) if cum[k] <= m.start())
             b_ = max(k for k in range(len(cum)) if cum[k] < m.end())
         else:
-            m = re.search(pat[2], ts)
+            m = rx.search(ts)
             if not m: continue
             a_ = ts.count(" ", 0, m.start() + 1) - 1
             b_ = ts.count(" ", 0, m.end()) - 1
