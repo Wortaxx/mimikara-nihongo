@@ -817,8 +817,61 @@ async function ankiCheck(kind) {
   const model = [ANKI_MODEL, ANKI_OLD + '（動画）'].find(m => models.includes(m));
   if (!model) throw new Error(`AnkiDroid にノートタイプ「${ANKI_MODEL}」がありません。先に「Anki」画面で .apkg を一度作って、AnkiDroid に読み込んでください。`);
   let deck = [ankiDeck(kind), ankiDeck(kind, ANKI_OLD)].find(d => decks.includes(d));
-  if (!deck) { deck = ankiDeck(kind); await ankiConnect('createDeck', { deck }); }   // ノートタイプがあれば、デッキはここで作る
+  if (!deck) {
+    // ノートタイプがあれば、デッキはここで作る。ただし AnkiConnect Android は createDeck ができない（デッキも作られない）ので、
+    // そのときは、もうある「耳から日本語」のデッキ（親デッキなど）に入れる
+    try { await ankiConnect('createDeck', { deck: ankiDeck(kind) }); }
+    catch (e) { }
+    const now = await ankiConnect('deckNames').catch(() => decks);
+    if (now.includes(ankiDeck(kind))) deck = ankiDeck(kind);
+    else {   // デッキがない：.apkg でデッキを作ってもらう（noDeckSheet）。もうある「耳から日本語」のデッキに入れることもできる
+      const ours = d => d === '耳から日本語' || d.startsWith('耳から日本語::') || d === ANKI_OLD || d.startsWith(ANKI_OLD + '::');
+      throw Object.assign(new Error(`AnkiDroid にデッキ「${ankiDeck(kind)}」がありません。`), { noDeck: { kind, model, alt: now.filter(ours).sort((a, b) => a.length - b.length)[0] || null } });
+    }
+  }
   return (ANKI_READY[kind] = { model, deck });
+}
+// まだ送っていないカード（その種類の分）を .apkg にする
+async function ankiApkg(q, kind, opt = ankiOpt()) {
+  const items = [];
+  for (const x of q) {
+    const clip = hasAudio(x.l) ? await dbGet('clips', x.l.id) : null;
+    const name = ankiClipName(x.l);
+    items.push({ guid: 'frierenjp_' + x.key, tags: ankiTags(x.l, x.base), media: clip ? { [name]: clip } : {}, fields: ankiFields(x.l, opt, clip ? name : '', x.base) });
+  }
+  return { blob: await AnkiExport.buildApkg(items, ankiDeck(kind)), fname: `mimikara_${today()}_${items.length}.apkg`, n: items.length };
+}
+const ankiQueued = kind => [...S.ankiQ].map(ankiItem).filter(x => x && epType(S.eps[x.l.ep]) === kind);
+// AnkiConnect Android はデッキを作れない。はじめての種類（ラノベ・オーディオブックなど）のカードは、.apkg にして AnkiDroid で開いてもらう
+// （.apkg を読み込むとデッキができて、次からは直接入る）
+function noDeckSheet(nd, after) {
+  const { kind, model, alt } = nd, name = ankiDeck(kind), q = ankiQueued(kind);
+  const st = h('div', { class: 'small muted', style: 'margin-top:10px' });
+  const mk = h('button', { class: 'btn primary', style: 'flex:1', html: ICON.download + '<span>.apkg を作る</span>', onclick: async () => {
+    mk.disabled = true; st.innerHTML = '<span class="spinner"></span> カードを作成中…';
+    try {
+      const { blob, fname, n } = await ankiApkg(q, kind);
+      if (!(await saveFile(blob, fname))) { st.textContent = ''; mk.disabled = false; return; }
+      q.forEach(x => { S.ankiDone.add(x.key); S.ankiQ.delete(x.key); }); saveAnki(); q.forEach(x => dispatchEvent(new CustomEvent('ankichange', { detail: x.key })));
+      delete ANKI_READY[kind];
+      bg.remove(); toast(`${n} 枚を .apkg にしました。AnkiDroid で開くと、デッキ「${name}」ができます。`, 7000);
+      if (after) after();
+    } catch (e) { console.error(e); st.textContent = 'エラー：' + e.message; mk.disabled = false; }
+  } });
+  const useAlt = alt ? h('button', { class: 'btn sm', style: 'margin-top:12px;width:100%', onclick: async e => {
+    const b = e.currentTarget; b.disabled = true;
+    ANKI_READY[kind] = { model, deck: alt };
+    let ok = 0;
+    try { for (const x of q) { b.innerHTML = `<span class="spinner"></span> ${ok + 1} / ${q.length}`; await ankiSendLive(x.l, x.base); ok++; } toast(`${ok} 枚を「${alt}」に入れました`); }
+    catch (err) { toast(`${ok} 枚送信。エラー：${err.message}`, 6000); }
+    bg.remove(); if (after) after();
+  } }, `今回は「${alt}」に入れる`) : null;
+  const bg = sheet(h('div', {},
+    h('h2', { style: 'margin:0 0 6px' }, 'デッキを作る'),
+    h('p', { class: 'small', style: 'margin:0 0 8px' }, `AnkiDroid にデッキ「${name}」がまだありません。AnkiConnect Android はデッキを作れないので、このカード${q.length > 1 ? `（まだ送っていない ${q.length} 枚）` : ''}を .apkg にします。`),
+    h('p', { class: 'small muted', style: 'margin:0 0 14px' }, '共有メニューで AnkiDroid を選ぶと、カードといっしょにデッキができます。次からは ＋ で直接入ります。'),
+    h('div', { class: 'row', style: 'gap:8px' }, h('button', { class: 'btn', style: 'flex:1', onclick: () => bg.remove() }, 'あとで'), mk),
+    useAlt, st));
 }
 async function ankiSendLive(l, base = null) {
   const key = base ? wkey(l, base) : l.id;
@@ -854,7 +907,7 @@ function ankiBtn(l, small = false, base = null) { // small: true＝アイコン�
     if (S.ankiDone.has(key)) { toast(base ? 'この言葉はもう AnkiDroid に入っています。' : 'この文はもう AnkiDroid に入っています。'); return; }
     b.disabled = true; b.innerHTML = '<span class="spinner"></span>' + (small ? '' : '<span>送信中…</span>');
     try { await ankiSendLive(l, base); buzz(15); logCount('anki'); toast('AnkiDroid に追加しました'); }
-    catch (err) { S.ankiQ.add(key); saveAnki(key); toast('送れませんでした（あとで送れるように残しました）：' + err.message, 6000); }
+    catch (err) { S.ankiQ.add(key); saveAnki(key); if (err.noDeck) noDeckSheet(err.noDeck); else toast('送れませんでした（あとで送れるように残しました）：' + err.message, 6000); }
     b.disabled = false; draw();
   };
   const sync = e => { if (!b.isConnected) removeEventListener('ankichange', sync); else if (e.detail === key) draw(); };
@@ -1172,7 +1225,7 @@ function viewSettings() {
 }
 
 // ================= アプリの更新 =================
-const APP_VERSION = 32; // sw.js の CACHE（animejp-v32）と同じ番号にする
+const APP_VERSION = 33; // sw.js の CACHE（animejp-v33）と同じ番号にする
 async function latestVersion() {
   const txt = await fetch('sw.js?nc=' + Date.now(), { cache: 'no-store' }).then(r => r.text());
   const m = txt.match(/animejp-v(\d+)/); return m ? +m[1] : 0;
@@ -2522,7 +2575,7 @@ function viewAnkiBox() {
     S.settings.ankiLive && q.length ? h('button', { class: 'btn sm primary', style: 'margin-top:10px;margin-left:6px', html: ICON.check + `<span>AnkiDroid に直接送る（${q.length}）</span>`, onclick: async e => {
       const b = e.currentTarget; b.disabled = true; let ok = 0;
       try { for (const x of q) { b.innerHTML = `<span class="spinner"></span> ${ok + 1} / ${q.length}`; await ankiSendLive(x.l, x.base); ok++; } toast(`${ok} 枚を AnkiDroid に追加しました`); }
-      catch (err) { toast(`${ok} 枚送信。エラー：${err.message}`, 6000); }
+      catch (err) { if (err.noDeck) { if (ok) toast(`${ok} 枚を AnkiDroid に追加しました`); noDeckSheet(err.noDeck, () => go('ankibox')); return; } toast(`${ok} 枚送信。エラー：${err.message}`, 6000); }
       go('ankibox');
     } }) : null));
   w.append(h('div', { class: 'card' },
@@ -2548,18 +2601,11 @@ function viewAnkiBox() {
   goBtn.onclick = async () => {
     goBtn.disabled = true; status.innerHTML = '<span class="spinner"></span> カードを作成中…';
     try {
-      const items = [];
-      for (const x of q) {
-        const clip = hasAudio(x.l) ? await dbGet('clips', x.l.id) : null;
-        const name = ankiClipName(x.l);
-        items.push({ guid: 'frierenjp_' + x.key, tags: ankiTags(x.l, x.base), media: clip ? { [name]: clip } : {}, fields: ankiFields(x.l, opt, clip ? name : '', x.base) });
-      }
-      const blob = await AnkiExport.buildApkg(items, ankiDeck(kind));
-      const fname = `mimikara_${today()}_${items.length}.apkg`;
+      const { blob, fname, n } = await ankiApkg(q, kind, opt);
       const shared = !!((navigator.userAgentData ? navigator.userAgentData.mobile : matchMedia('(pointer: coarse)').matches) && navigator.canShare && navigator.canShare({ files: [new File([blob], fname)] }));
       await saveFile(blob, fname);
       q.forEach(x => { S.ankiDone.add(x.key); S.ankiQ.delete(x.key); }); saveAnki();
-      toast(`${items.length} 枚のカードを作りました`);
+      toast(`${n} 枚のカードを作りました`);
       status.textContent = shared ? 'AnkiDroid を選んで開いてください。' : 'ダウンロードした .apkg を開くと AnkiDroid に入ります。';
       setTimeout(() => go('ankibox'), 2500);
     } catch (e) { console.error(e); status.textContent = 'エラー：' + e.message; goBtn.disabled = false; }

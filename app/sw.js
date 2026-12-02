@@ -1,5 +1,5 @@
 // オフラインでも使えるように、アプリをキャッシュに保存する。
-const CACHE = 'animejp-v32';
+const CACHE = 'animejp-v33';
 const FILES = ['./', 'index.html', 'app.css', 'app.js', 'audio.js', 'anki.js', 'grammar_ja.js', 'fflate.min.js', 'sql-wasm.js', 'sql-wasm.wasm', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png', 'icon-maskable.png'];
 // 新しい版を入れるときは、ブラウザに残っている古いファイル（GitHub Pages は10分残る）を使わずにネットから取る
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())); });
