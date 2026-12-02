@@ -1168,7 +1168,7 @@ function viewSettings() {
 }
 
 // ================= アプリの更新 =================
-const APP_VERSION = 30; // sw.js の CACHE（animejp-v30）と同じ番号にする
+const APP_VERSION = 31; // sw.js の CACHE（animejp-v31）と同じ番号にする
 async function latestVersion() {
   const txt = await fetch('sw.js?nc=' + Date.now(), { cache: 'no-store' }).then(r => r.text());
   const m = txt.match(/animejp-v(\d+)/); return m ? +m[1] : 0;
@@ -3163,9 +3163,23 @@ function viewNovelVol(vid) {
           h('div', { class: 'small muted' }, `${e.lines.length} 文` + (ntate() ? `・約${Math.max(1, Math.round((e.chars || 0) / 1000))}千字` : `・${n} ページ`) + `${f >= 1 ? '・読了 ✓' : f > 0 ? `・${Math.round(100 * f)}%` : ''}`), h('div', { class: 'bar' }, h('i', { style: `width:${100 * f}%` }))),
         h('div', { class: 'nchb' },
           h('button', { class: 'chip' + (inPool.has(id) ? ' on' : ''), onclick: () => { togglePractice(id); drawList(); } }, inPool.has(id) ? '✓ 練習' : '練習'),
-          h('button', { class: 'btn sm', onclick: () => startRound('mezcla', { only: id }) }, 'テスト'))));
+          h('button', { class: 'btn sm', onclick: () => startRound('mezcla', { only: id }) }, 'テスト'),
+          f > 0 ? h('button', { class: 'iconbtn nrst', 'aria-label': '読んだ所をリセット', title: '読んだ所をリセット', html: ICON.replay, onclick: () => resetRead(id) }) : null)));
     }
   };
+  // まちがえて最後まで進んだときなど：その章を「まだ読んでいない」にもどす（練習の記録は残す）
+  function resetRead(id) {
+    const e = S.eps[id];
+    const bg = sheet(h('div', {}, h('h2', { style: 'margin:0 0 6px' }, '読んだ所をリセット'),
+      h('p', { class: 'small muted', style: 'margin:0 0 14px' }, `「${e.title}」を、まだ読んでいない章にもどします。続きは章の最初からになります。練習の記録はそのまま残ります。`),
+      h('div', { class: 'row', style: 'gap:8px' },
+        h('button', { class: 'btn', style: 'flex:1', onclick: () => bg.remove() }, 'やめる'),
+        h('button', { class: 'btn primary', style: 'flex:1', onclick: () => {
+          delete nread()[id];
+          const p = npos()[vid]; if (p && p.ep === id) npos()[vid] = { ep: id, pa: 0 };
+          saveSettings(); bg.remove(); toast('リセットしました'); go('nvol', vid);
+        } }, 'リセット'))));
+  }
   drawList();
   w.append(h('p', { class: 'small muted', style: 'margin:8px 4px 24px' }, '「練習」に ✓ のある章が、ホームの練習に出ます（何も選んでいないときは、読み始めた章）。「テスト」は、その章だけの問題です（話の流れ・言葉・文法）。'));
 }

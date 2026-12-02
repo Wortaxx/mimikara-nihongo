@@ -500,6 +500,8 @@ select{-webkit-appearance:none;appearance:none;padding-right:34px;background-ima
 .nchm b{font-family:var(--ja)}
 .nchb{display:flex;gap:6px;align-items:center;flex:none}
 .nchb .chip{padding:5px 10px;font-size:13px}
+.nchb .nrst{width:32px;height:32px;color:var(--muted)}
+.nchb .nrst svg{width:17px;height:17px}
 /* ---- reader */
 .nreader{--nfs:19px}
 .nprog{height:3px;background:var(--surface2);border-radius:3px;overflow:hidden;margin:-4px 0 12px}
