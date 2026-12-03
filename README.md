@@ -989,7 +989,7 @@ Then rebuild your packs with `--rehacer` so the new patterns are detected in the
 
 - The app has no backend. Nothing leaves your device, with three exceptions: the optional speech recognition used for the shadowing pronunciation score (the browser's own service), IMABI links when you open them, and AnkiConnect, which stays on the same phone.
 - **The repository contains no anime, audiobook or light novel content.** `paquetes/` is excluded in `.gitignore`. Only process media you own, and don't publish the generated packs, since they contain copyrighted clips, subtitles and text.
-- The screenshots in this README show a few frames and subtitle lines from *Frieren: Beyond Journey's End* (葬送のフリーレン) and a few lines from the audiobook of *Your Name.* (小説 君の名は。) purely to illustrate how the app works. They are © their respective owners. The progress numbers in the screenshots are demo data.
+- The screenshots and the demo video in this README show a few frames and subtitle lines from *Frieren: Beyond Journey's End* (葬送のフリーレン), a few lines from the audiobook of *Your Name.* (小説 君の名は。), and the covers and a few pages of the light novel *Rascal Does Not Dream of Bunny Girl Senpai* (青春ブタ野郎はバニーガール先輩の夢を見ない) purely to illustrate how the app works. They are © their respective owners. The progress numbers in the screenshots are demo data.
 
 ## 🙏 Credits
 
