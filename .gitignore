@@ -12,3 +12,6 @@ script/jmdict_min.db
 script/yomitan-dictionaries-*.json
 script/dicts.sqlite
 script/COMANDOS.txt
+
+# promo video renders (local only)
+promo/
