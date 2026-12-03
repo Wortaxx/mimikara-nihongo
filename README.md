@@ -6,7 +6,7 @@
 
 ### Learn Japanese from the anime, audiobooks and light novels you actually watch, listen to and read.
 
-https://github.com/user-attachments/assets/ad7c62be-9691-4050-81fc-b96afe129e3f
+https://github.com/user-attachments/assets/5e770c4a-f9d1-44f1-8932-7d2b36a47133
 
 [**📱 Install the app**](#-install-the-app-on-your-phone) · [**Features**](#-features) · [**Quick start**](#-quick-start) · [**Setup guide**](#-setup-guide) · [**Anki**](#6-set-up-anki) · [**FAQ**](#-faq)
 
